@@ -60,7 +60,8 @@ const modules = [
   { title: '实现提取', agent: 'Extractor', icon: 'List', color: '#8b5cf6', path: '/papers', desc: '复现要点、实现卡片' },
   { title: '代码生成', agent: 'CodeGen', icon: 'Monitor', color: '#10b981', path: '/papers', desc: '项目骨架、伪代码' },
   { title: '讲解生成', agent: 'Presenter', icon: 'VideoCamera', color: '#f59e0b', path: '/papers', desc: 'PPT、演讲稿、脚本' },
-  { title: '任务轨迹', agent: 'Trace', icon: 'List', color: '#64748b', path: '/tasks', desc: '智能体执行可观测' },
+  // Task trace feature hidden from the frontend.
+  // { title: '任务轨迹', agent: 'Trace', icon: 'List', color: '#64748b', path: '/tasks', desc: '智能体执行可观测' },
 ]
 
 onMounted(async () => {

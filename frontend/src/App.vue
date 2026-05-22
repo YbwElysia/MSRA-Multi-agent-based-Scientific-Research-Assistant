@@ -63,7 +63,8 @@ const nav = [
   { path: '/', label: '工作台', icon: 'HomeFilled' },
   { path: '/papers', label: '文献库', icon: 'Document' },
   { path: '/tracker', label: '前沿跟踪', icon: 'TrendCharts' },
-  { path: '/tasks', label: '任务轨迹', icon: 'List' },
+  // Task trace feature hidden from the frontend.
+  // { path: '/tasks', label: '任务轨迹', icon: 'List' },
   { path: '/architecture', label: '架构说明', icon: 'Connection' },
   { path: '/settings', label: '设置 (API Key)', icon: 'Setting' },
 ]
@@ -72,7 +73,7 @@ const titles = Object.fromEntries(nav.map((n) => [n.path, n.label]))
 
 const currentTitle = computed(() => {
   if (route.path.startsWith('/papers/')) return '论文详情'
-  if (route.path.startsWith('/tasks/')) return '智能体任务'
+  // if (route.path.startsWith('/tasks/')) return '智能体任务'
   return titles[route.path] || '科研文献智能系统'
 })
 

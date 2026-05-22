@@ -14,7 +14,25 @@
       </el-space>
     </div>
 
-    <el-table :data="papers" v-loading="loading" stripe class="paper-table">
+    <div class="library-controls">
+      <div class="search-group">
+        <el-input
+          v-model="searchInput"
+          :prefix-icon="Search"
+          clearable
+          placeholder="搜索标题、作者、arXiv ID"
+          class="paper-search"
+          @keyup.enter="handleSearch"
+        />
+        <el-button type="primary" :icon="Search" @click="handleSearch">搜索</el-button>
+        <el-button @click="resetSearch">重置</el-button>
+      </div>
+      <span class="result-count">
+        共 {{ papers.length }} 篇，匹配 {{ filteredPapers.length }} 篇
+      </span>
+    </div>
+
+    <el-table :data="pagedPapers" v-loading="loading" stripe class="paper-table">
       <el-table-column prop="id" label="ID" width="72" />
       <el-table-column prop="title" label="标题" show-overflow-tooltip min-width="280" />
       <el-table-column prop="source" label="来源" width="90">
@@ -29,12 +47,27 @@
           </el-tag>
         </template>
       </el-table-column>
+      <el-table-column label="上传时间" width="170">
+        <template #default="{ row }">
+          {{ formatTime(row.created_at) }}
+        </template>
+      </el-table-column>
       <el-table-column label="操作" width="100" fixed="right">
         <template #default="{ row }">
           <el-button type="primary" link @click="$router.push(`/papers/${row.id}`)">分析</el-button>
         </template>
       </el-table-column>
     </el-table>
+
+    <div v-if="filteredPapers.length" class="pagination-wrap">
+      <el-pagination
+        v-model:current-page="currentPage"
+        v-model:page-size="pageSize"
+        :page-sizes="[10, 20, 50]"
+        :total="filteredPapers.length"
+        layout="total, sizes, prev, pager, next, jumper"
+      />
+    </div>
 
     <el-dialog v-model="arxivVisible" title="从 arXiv 导入" width="420px">
       <el-input v-model="arxivId" placeholder="例如 2301.00001" />
@@ -47,15 +80,61 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Link, Refresh, Upload } from '@element-plus/icons-vue'
+import { Link, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import api from '../api/client'
 
 const papers = ref([])
 const loading = ref(false)
 const arxivVisible = ref(false)
 const arxivId = ref('')
+const searchInput = ref('')
+const searchKeyword = ref('')
+const currentPage = ref(1)
+const pageSize = ref(10)
+
+const filteredPapers = computed(() => {
+  const keyword = searchKeyword.value.trim().toLowerCase()
+  if (!keyword) return papers.value
+
+  return papers.value.filter((paper) =>
+    [paper.title, paper.authors, paper.arxiv_id, paper.source, paper.parse_status]
+      .filter(Boolean)
+      .some((value) => String(value).toLowerCase().includes(keyword))
+  )
+})
+
+const pagedPapers = computed(() => {
+  const start = (currentPage.value - 1) * pageSize.value
+  return filteredPapers.value.slice(start, start + pageSize.value)
+})
+
+watch(pageSize, () => {
+  currentPage.value = 1
+})
+
+function handleSearch() {
+  searchKeyword.value = searchInput.value.trim()
+  currentPage.value = 1
+}
+
+function resetSearch() {
+  searchInput.value = ''
+  searchKeyword.value = ''
+  currentPage.value = 1
+}
+
+function formatTime(value) {
+  if (!value) return '-'
+  return new Date(value).toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
 
 async function load() {
   loading.value = true
@@ -94,5 +173,31 @@ onMounted(load)
 }
 .paper-table {
   border-radius: var(--radius);
+}
+.library-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+.search-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.paper-search {
+  width: 360px;
+}
+.result-count {
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.pagination-wrap {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
 }
 </style>

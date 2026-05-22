@@ -72,9 +72,11 @@
             </el-button>
           </el-space>
           <p v-if="running" class="hint">正在拉取 arXiv 并调用大模型，约 1～3 分钟，请稍候…</p>
+          <!-- Task trace feature hidden from the frontend.
           <el-button v-if="lastTaskId" link type="primary" class="mt-link" @click="goTask">
             查看任务轨迹 #{{ lastTaskId }}
           </el-button>
+          -->
         </el-card>
 
         <el-card class="mt">
@@ -126,12 +128,12 @@
 
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+// import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { marked } from 'marked'
 import api from '../api/client'
 
-const router = useRouter()
+// const router = useRouter()
 const subs = ref([])
 const digests = ref([])
 const feed = ref([])
@@ -195,7 +197,7 @@ async function pollResults(taskId, mode, attempts = 40) {
       try {
         const { data: task } = await api.get(`/agents/tasks/${taskId}`)
         if (task.status === 'failed') {
-          lastError.value = task.error_message || '任务失败，请查看任务轨迹'
+          lastError.value = task.error_message || '任务失败，请稍后刷新页面查看结果'
           ElMessage.error(lastError.value)
           return
         }
@@ -214,7 +216,7 @@ async function pollResults(taskId, mode, attempts = 40) {
       }
     }
   }
-  ElMessage.warning('处理时间较长，请稍后点击「查看任务轨迹」或刷新页面')
+  ElMessage.warning('处理时间较长，请稍后刷新页面查看结果')
 }
 
 async function createSub() {
@@ -258,9 +260,9 @@ async function run(mode) {
   }
 }
 
-function goTask() {
-  if (lastTaskId.value) router.push(`/tasks/${lastTaskId.value}`)
-}
+// function goTask() {
+//   if (lastTaskId.value) router.push(`/tasks/${lastTaskId.value}`)
+// }
 
 async function importPaper(p) {
   await api.post('/papers/from-arxiv', null, { params: { arxiv_id: p.arxiv_id } })
