@@ -72,6 +72,7 @@ const nav = [
 const titles = Object.fromEntries(nav.map((n) => [n.path, n.label]))
 
 const currentTitle = computed(() => {
+  if (route.path.startsWith('/papers/') && route.path.endsWith('/source')) return '查看原文'
   if (route.path.startsWith('/papers/')) return '论文详情'
   // if (route.path.startsWith('/tasks/')) return '智能体任务'
   return titles[route.path] || '科研文献智能系统'

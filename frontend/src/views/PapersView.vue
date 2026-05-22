@@ -70,9 +70,10 @@
           {{ formatTime(row.created_at) }}
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="150" fixed="right">
+      <el-table-column label="操作" width="220" fixed="right">
         <template #default="{ row }">
-          <el-button type="primary" link @click="$router.push(`/papers/${row.id}`)">分析</el-button>
+          <el-button type="primary" link @click="openSource(row)">查看原文</el-button>
+          <el-button type="primary" link @click="$router.push(`/papers/${row.id}`)">处理</el-button>
           <el-button type="danger" link :icon="Delete" @click="deletePaper(row)">删除</el-button>
         </template>
       </el-table-column>
@@ -100,10 +101,12 @@
 
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, Link, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import api from '../api/client'
 
+const router = useRouter()
 const papers = ref([])
 const loading = ref(false)
 const arxivVisible = ref(false)
@@ -203,20 +206,36 @@ async function updateCategory(row, category) {
   }
 }
 
+function openSource(row) {
+  if (row.source !== 'upload') {
+    ElMessage.warning('当前仅支持查看上传 PDF 的源文件')
+    return
+  }
+  router.push(`/papers/${row.id}/source`)
+}
+
 async function deletePaper(row) {
-  await ElMessageBox.confirm(
-    `确定删除《${row.title}》吗？相关任务、成果和本地文件也会一起删除。`,
-    '删除文献',
-    {
-      type: 'warning',
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-      confirmButtonClass: 'el-button--danger',
-    }
-  )
+  try {
+    await ElMessageBox.confirm(
+      `确认删除《${row.title}》吗？相关任务、成果和本地文件也会一起删除。`,
+      '删除文献',
+      {
+        confirmButtonText: '删除',
+        cancelButtonText: '取消',
+        type: 'warning',
+        confirmButtonClass: 'el-button--danger',
+      }
+    )
+  } catch {
+    return
+  }
+
   await api.delete(`/papers/${row.id}`)
-  ElMessage.success('文献已删除')
+  ElMessage.success('删除成功')
   await load()
+
+  const maxPage = Math.max(1, Math.ceil(filteredPapers.value.length / pageSize.value))
+  if (currentPage.value > maxPage) currentPage.value = maxPage
 }
 
 onMounted(load)

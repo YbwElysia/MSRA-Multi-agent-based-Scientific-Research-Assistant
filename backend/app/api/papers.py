@@ -2,11 +2,13 @@ import shutil
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.paths import get_data_dir
 from app.models.entities import AgentTask, AgentTrace, Artifact, Paper, PaperSource
 from app.schemas.common import MessageResponse, PaperCategoryUpdate, PaperDetail, PaperOut
 from app.services.arxiv_service import fetch_arxiv_papers
@@ -29,6 +31,27 @@ async def get_paper(paper_id: int, db: AsyncSession = Depends(get_db)):
     return paper
 
 
+@router.get("/{paper_id}/source")
+async def get_paper_source(paper_id: int, db: AsyncSession = Depends(get_db)):
+    paper = await db.get(Paper, paper_id)
+    if not paper:
+        raise HTTPException(404, "论文不存在")
+    if paper.source != PaperSource.upload or not paper.file_path:
+        raise HTTPException(404, "暂无可查看的上传源文件")
+
+    path = Path(paper.file_path)
+    if not path.exists() or not path.is_file():
+        raise HTTPException(404, "源文件不存在")
+    if path.suffix.lower() != ".pdf":
+        raise HTTPException(400, "仅支持查看 PDF 源文件")
+
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{path.name}"'},
+    )
+
+
 @router.patch("/{paper_id}/category", response_model=PaperOut)
 async def update_paper_category(
     paper_id: int,
@@ -42,43 +65,6 @@ async def update_paper_category(
     await db.commit()
     await db.refresh(paper)
     return paper
-
-
-@router.delete("/{paper_id}", response_model=MessageResponse)
-async def delete_paper(paper_id: int, db: AsyncSession = Depends(get_db)):
-    paper = await db.get(Paper, paper_id)
-    if not paper:
-        raise HTTPException(404, "论文不存在")
-
-    task_ids = (
-        await db.execute(select(AgentTask.id).where(AgentTask.paper_id == paper_id))
-    ).scalars().all()
-    if task_ids:
-        await db.execute(delete(AgentTrace).where(AgentTrace.task_id.in_(task_ids)))
-    await db.execute(delete(AgentTask).where(AgentTask.paper_id == paper_id))
-    await db.execute(delete(Artifact).where(Artifact.paper_id == paper_id))
-    await db.delete(paper)
-    await db.commit()
-
-    if paper.file_path:
-        try:
-            Path(paper.file_path).unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    settings = get_settings()
-    for path in [
-        settings.export_dir / f"paper_{paper_id}_presentation.pptx",
-        settings.export_dir / f"paper_{paper_id}_presentation.json",
-        settings.export_dir / f"paper_{paper_id}_presentation.md",
-        get_settings().upload_dir.parent / "rag_index" / f"paper_{paper_id}.json",
-    ]:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    return MessageResponse(message="论文已删除")
 
 
 @router.post("/upload", response_model=MessageResponse)
@@ -101,6 +87,7 @@ async def upload_paper(
         title=meta.get("title") or file.filename,
         authors=meta.get("author"),
         source=PaperSource.upload,
+        category="未分类",
         file_path=str(dest),
         parse_status="processing",
     )
@@ -123,6 +110,7 @@ async def import_from_arxiv(arxiv_id: str, db: AsyncSession = Depends(get_db)):
         abstract=p["abstract"],
         arxiv_id=p["arxiv_id"],
         source=PaperSource.arxiv,
+        category="未分类",
         parsed_markdown=f"# {p['title']}\n\n## Abstract\n\n{p['abstract']}",
         parse_status="completed",
     )
@@ -135,3 +123,37 @@ async def import_from_arxiv(arxiv_id: str, db: AsyncSession = Depends(get_db)):
 @router.post("/search-arxiv")
 async def search_arxiv(query: str, max_results: int = 10):
     return fetch_arxiv_papers(query, max_results)
+
+
+@router.delete("/{paper_id}", response_model=MessageResponse)
+async def delete_paper(paper_id: int, db: AsyncSession = Depends(get_db)):
+    paper = await db.get(Paper, paper_id)
+    if not paper:
+        raise HTTPException(404, "论文不存在")
+
+    file_path = Path(paper.file_path) if paper.file_path else None
+    task_ids = (
+        await db.execute(select(AgentTask.id).where(AgentTask.paper_id == paper_id))
+    ).scalars().all()
+    if task_ids:
+        await db.execute(delete(AgentTrace).where(AgentTrace.task_id.in_(task_ids)))
+        await db.execute(delete(AgentTask).where(AgentTask.id.in_(task_ids)))
+
+    await db.execute(delete(Artifact).where(Artifact.paper_id == paper_id))
+    await db.delete(paper)
+    await db.commit()
+
+    for path in [
+        file_path,
+        get_data_dir() / "rag_index" / f"paper_{paper_id}.json",
+        get_settings().export_dir / f"paper_{paper_id}_presentation.pptx",
+        get_settings().export_dir / f"paper_{paper_id}_presentation.json",
+        get_settings().export_dir / f"paper_{paper_id}_presentation.md",
+    ]:
+        if path and path.exists() and path.is_file():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    return MessageResponse(message="删除成功")

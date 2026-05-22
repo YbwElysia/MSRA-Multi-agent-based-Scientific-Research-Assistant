@@ -10,6 +10,7 @@
       <h1>{{ paper?.title || '论文详情' }}</h1>
       <div class="paper-meta-line">
         <el-tag size="small" effect="plain">{{ paper?.source || '-' }}</el-tag>
+        <el-tag size="small" effect="plain">{{ paper?.category || '未分类' }}</el-tag>
         <el-tag :type="paper?.parse_status === 'completed' ? 'success' : 'info'" size="small">
           {{ paper?.parse_status || '-' }}
         </el-tag>
@@ -26,9 +27,9 @@
           <el-button
             type="primary"
             class="full-action"
-            :loading="processingKey === 'all'"
-            :disabled="Boolean(processingKey)"
-            @click="run(['understand','implement','code','present'], 'all')"
+            :loading="isPipelineRunning"
+            :disabled="isPipelineRunning"
+            @click="run(resolveAllGoals(), 'all')"
           >
             一键处理
           </el-button>
@@ -51,9 +52,9 @@
               </div>
               <el-button
                 size="small"
-                :loading="processingKey === item.key || processingKey === 'all'"
-                :disabled="Boolean(processingKey)"
-                @click.stop="run(item.goals, item.key)"
+                :loading="isProcessRunning(item)"
+                :disabled="isPipelineRunning && !isProcessRunning(item)"
+                @click.stop="run(resolveGoals(item), item.key)"
               >
                 {{ item.action }}
               </el-button>
@@ -114,20 +115,13 @@
             </el-tab-pane>
           </el-tabs>
         </el-card>
-        <!-- Task trace feature hidden from the frontend.
-        <el-card v-if="lastTaskId" class="mt">
-          <el-button type="primary" link @click="$router.push(`/tasks/${lastTaskId}`)">
-            查看任务 #{{ lastTaskId }} 轨迹
-          </el-button>
-        </el-card>
-        -->
       </el-col>
     </el-row>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Loading } from '@element-plus/icons-vue'
@@ -139,14 +133,16 @@ const paperId = computed(() => Number(route.params.id))
 const paper = ref(null)
 const artifacts = ref([])
 const loading = ref(false)
+const running = ref(false)
 const question = ref('')
 const asking = ref(false)
 const answer = ref('')
 const lastTaskId = ref(null)
 const activeTab = ref('artifacts')
 const processingKey = ref('')
-const pollingTaskId = ref(null)
 const selectedProcessKey = ref('understand')
+const runningTask = ref(null)
+let pollTimer = null
 
 const processCards = [
   {
@@ -191,9 +187,9 @@ const selectedProcess = computed(
 
 const selectedArtifact = computed(() => latestArtifactFor(selectedProcess.value))
 
-const isSelectedProcessing = computed(
-  () => processingKey.value === selectedProcessKey.value || processingKey.value === 'all'
-)
+const isSelectedProcessing = computed(() => isProcessRunning(selectedProcess.value))
+
+const isPipelineRunning = computed(() => Boolean(runningTask.value) || running.value)
 
 function formatTime(value) {
   if (!value) return '-'
@@ -204,17 +200,6 @@ function formatTime(value) {
     hour: '2-digit',
     minute: '2-digit',
   })
-}
-
-function keyForGoals(goals = []) {
-  const goalSet = new Set(goals)
-  if (goalSet.has('understand') && goalSet.has('implement') && goalSet.has('code') && goalSet.has('present')) {
-    return 'all'
-  }
-  if (goalSet.has('code')) return 'code'
-  if (goalSet.has('present')) return 'present'
-  if (goalSet.has('implement')) return 'implement'
-  return 'understand'
 }
 
 function hasArtifact(item) {
@@ -240,8 +225,26 @@ function selectProcess(key) {
   activeTab.value = 'artifacts'
 }
 
+function runningGoals() {
+  if (runningTask.value?.goals?.length) return runningTask.value.goals
+  if (processingKey.value === 'all') return ['understand', 'implement', 'code', 'present']
+  return processingKey.value ? [processingKey.value] : []
+}
+
+function resolveGoals(item) {
+  return item.goals
+}
+
+function resolveAllGoals() {
+  return ['understand', 'implement', 'code', 'present']
+}
+
+function isProcessRunning(item) {
+  return runningGoals().includes(item.key)
+}
+
 function getProcessStatus(item) {
-  if (processingKey.value === item.key || processingKey.value === 'all') return '处理中'
+  if (isProcessRunning(item)) return '处理中'
   if (hasArtifact(item)) return '已处理'
   return '未处理'
 }
@@ -262,71 +265,90 @@ function processStatusClass(item) {
 async function load() {
   loading.value = true
   try {
-    const [p, a, active] = await Promise.all([
+    const [p, a, task] = await Promise.all([
       api.get(`/papers/${paperId.value}`),
       api.get(`/artifacts/paper/${paperId.value}`),
-      api.get(`/agents/paper/${paperId.value}/active-task`),
+      api.get(`/agents/papers/${paperId.value}/running`),
     ])
     paper.value = p.data
     artifacts.value = a.data
-    if (active.data.task) {
-      resumeTask(active.data.task)
-    }
+    runningTask.value = task.data.task_id ? task.data : null
+    if (runningTask.value) startPolling()
   } finally {
     loading.value = false
   }
 }
 
-async function waitForTask(taskId, key) {
-  for (let i = 0; i < 120; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 2000))
-    const { data } = await api.get(`/agents/tasks/${taskId}`)
-    if (data.status === 'completed') {
-      await load()
-      return
-    }
-    if (data.status === 'failed') {
-      throw new Error(data.error_message || '任务执行失败')
-    }
-    if (processingKey.value !== key) return
-  }
-  throw new Error('任务仍在执行，请稍后刷新查看结果')
+async function loadRunningTask() {
+  const { data } = await api.get(`/agents/papers/${paperId.value}/running`)
+  runningTask.value = data.task_id ? data : null
+  if (runningTask.value) startPolling()
 }
 
-function resumeTask(task) {
-  if (!task?.id || pollingTaskId.value === task.id) return
-  const key = keyForGoals(task.goals)
-  pollingTaskId.value = task.id
-  processingKey.value = key
-  if (key !== 'all') selectedProcessKey.value = key
-  waitForTask(task.id, key)
-    .catch((e) => ElMessage.error(e?.message || '任务执行失败'))
-    .finally(() => {
-      if (pollingTaskId.value === task.id) pollingTaskId.value = null
-      if (processingKey.value === key) processingKey.value = ''
-    })
+function startPolling() {
+  if (pollTimer) return
+  pollTimer = window.setInterval(pollRunningTask, 3000)
+}
+
+function stopPolling() {
+  if (!pollTimer) return
+  window.clearInterval(pollTimer)
+  pollTimer = null
+}
+
+async function pollRunningTask() {
+  if (!runningTask.value?.task_id) {
+    stopPolling()
+    return
+  }
+  try {
+    const { data: task } = await api.get(`/agents/tasks/${runningTask.value.task_id}`)
+    if (task.status === 'pending' || task.status === 'running') return
+
+    stopPolling()
+    runningTask.value = null
+    processingKey.value = ''
+    await load()
+    if (task.status === 'failed') {
+      ElMessage.error(task.error_message || '处理失败')
+    }
+  } catch {
+    stopPolling()
+  }
 }
 
 async function run(goals, key = '') {
-  if (processingKey.value) return
-  const currentKey = key || 'all'
-  processingKey.value = currentKey
+  if (running.value || runningTask.value) return
+  const effectiveGoals = goals
+  if (!effectiveGoals.length) {
+    ElMessage.info('对应结果已生成，无需重复处理')
+    return
+  }
+  running.value = true
+  processingKey.value = key
   if (key && key !== 'all') selectedProcessKey.value = key
   try {
-    const { data } = await api.post('/agents/pipeline', { paper_id: paperId.value, goals })
+    const { data } = await api.post('/agents/pipeline', { paper_id: paperId.value, goals: effectiveGoals })
     lastTaskId.value = data.task_id
     ElMessage.success(data.message)
     activeTab.value = 'artifacts'
-    if (data.task_id) {
-      await waitForTask(data.task_id, currentKey)
-    } else {
+
+    if (data.data?.already_completed) {
       await load()
+      processingKey.value = ''
+      return
+    }
+
+    await loadRunningTask()
+    if (!runningTask.value && data.task_id) {
+      runningTask.value = { task_id: data.task_id, status: 'pending', goals: effectiveGoals }
+      startPolling()
     }
   } catch (e) {
     ElMessage.error(e?.message || '任务执行失败')
     throw e
   } finally {
-    if (processingKey.value === currentKey) processingKey.value = ''
+    running.value = false
   }
 }
 
@@ -350,6 +372,7 @@ function dlPpt() {
 }
 
 onMounted(load)
+onUnmounted(stopPolling)
 </script>
 
 <style scoped>

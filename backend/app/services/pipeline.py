@@ -10,6 +10,13 @@ from app.agents.trace_logger import TraceLogger
 from app.models.entities import AgentTask, Artifact, Paper, TaskStatus
 from app.services.ppt_export import export_pptx
 
+ARTIFACT_STATE_KEYS = {
+    "understanding": "understanding",
+    "implementation": "implementation_notes",
+    "code": "code_skeleton",
+    "presentation": "presentation",
+}
+
 
 async def _persist_traces(db: AsyncSession, task_id: int, traces: list[dict]) -> None:
     logger = TraceLogger(db, task_id)
@@ -55,6 +62,20 @@ async def _upsert_artifact(
     )
 
 
+async def _load_existing_artifacts(db: AsyncSession, paper_id: int) -> dict:
+    result = await db.execute(select(Artifact).where(Artifact.paper_id == paper_id))
+    existing: dict = {}
+    for artifact in result.scalars().all():
+        state_key = ARTIFACT_STATE_KEYS.get(artifact.artifact_type)
+        if not state_key:
+            continue
+        if artifact.artifact_type == "presentation" and artifact.meta:
+            existing[state_key] = artifact.meta
+        else:
+            existing[state_key] = artifact.content
+    return existing
+
+
 async def run_full_pipeline(
     db: AsyncSession,
     task: AgentTask,
@@ -65,6 +86,7 @@ async def run_full_pipeline(
     await db.commit()
 
     try:
+        existing_artifacts = await _load_existing_artifacts(db, paper.id)
         state: ResearchState = {
             "paper_id": paper.id,
             "paper_title": paper.title,
@@ -72,6 +94,7 @@ async def run_full_pipeline(
             "goals": goals,
             "task_id": task.id,
             "traces": [],
+            **existing_artifacts,
         }
         final = await run_pipeline(state)
 

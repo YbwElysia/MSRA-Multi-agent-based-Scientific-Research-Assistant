@@ -55,8 +55,6 @@ class Subscription(Base):
 
 
 class TrackedPaper(Base):
-    """前沿模块抓取的论文及 Agent 生成的简报。"""
-
     __tablename__ = "tracked_papers"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
