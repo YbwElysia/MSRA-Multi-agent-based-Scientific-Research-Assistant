@@ -26,9 +26,9 @@
           <el-button
             type="primary"
             class="full-action"
-            :loading="running && processingKey === 'all'"
-            :disabled="running"
-            @click="run(['understand','implement','code','present'], 'all')"
+            :loading="isPipelineRunning"
+            :disabled="isPipelineRunning"
+            @click="run(resolveAllGoals(), 'all')"
           >
             一键处理
           </el-button>
@@ -51,9 +51,9 @@
               </div>
               <el-button
                 size="small"
-                :loading="processingKey === item.key || processingKey === 'all'"
-                :disabled="running && processingKey !== item.key && processingKey !== 'all'"
-                @click.stop="run(item.goals, item.key)"
+                :loading="isProcessRunning(item)"
+                :disabled="isPipelineRunning && !isProcessRunning(item)"
+                @click.stop="run(resolveGoals(item), item.key)"
               >
                 {{ item.action }}
               </el-button>
@@ -127,7 +127,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Loading } from '@element-plus/icons-vue'
@@ -147,6 +147,8 @@ const lastTaskId = ref(null)
 const activeTab = ref('artifacts')
 const processingKey = ref('')
 const selectedProcessKey = ref('understand')
+const runningTask = ref(null)
+let pollTimer = null
 
 const processCards = [
   {
@@ -154,6 +156,7 @@ const processCards = [
     title: '全文理解',
     desc: '提炼研究问题、方法路线与核心贡献',
     action: '开始理解',
+    artifactType: 'understanding',
     artifactKeywords: ['理解'],
     goals: ['understand'],
   },
@@ -162,6 +165,7 @@ const processCards = [
     title: '实现提取',
     desc: '整理复现要点、实验设置与关键模块',
     action: '提取实现',
+    artifactType: 'implementation',
     artifactKeywords: ['实现', '复现'],
     goals: ['understand', 'implement'],
   },
@@ -170,6 +174,7 @@ const processCards = [
     title: '代码生成',
     desc: '生成项目骨架、伪代码或核心实现',
     action: '生成代码',
+    artifactType: 'code',
     artifactKeywords: ['代码'],
     goals: ['understand', 'implement', 'code'],
   },
@@ -178,6 +183,7 @@ const processCards = [
     title: '讲解 / PPT',
     desc: '生成汇报提纲、演讲稿或 PPT 内容',
     action: '生成讲解',
+    artifactType: 'presentation',
     artifactKeywords: ['讲解', '汇报', 'PPT'],
     goals: ['understand', 'implement', 'present'],
   },
@@ -192,8 +198,10 @@ const selectedProcess = computed(
 const selectedArtifact = computed(() => latestArtifactFor(selectedProcess.value))
 
 const isSelectedProcessing = computed(
-  () => processingKey.value === selectedProcessKey.value || processingKey.value === 'all'
+  () => isProcessRunning(selectedProcess.value)
 )
+
+const isPipelineRunning = computed(() => Boolean(runningTask.value) || running.value)
 
 function formatTime(value) {
   if (!value) return '-'
@@ -211,6 +219,7 @@ function hasArtifact(item) {
 }
 
 function matchesArtifact(item, artifact) {
+  if (artifact.artifact_type === item.artifactType) return true
   if (item.key === 'present' && artifact.artifact_type === 'presentation') return true
   const title = artifact.title || ''
   return item.artifactKeywords.some((keyword) => title.includes(keyword))
@@ -231,8 +240,29 @@ function selectProcess(key) {
   activeTab.value = 'artifacts'
 }
 
+function runningGoals() {
+  if (runningTask.value?.goals?.length) return runningTask.value.goals
+  if (processingKey.value === 'all') return ['understand', 'implement', 'code', 'present']
+  return processingKey.value ? [processingKey.value] : []
+}
+
+function resolveGoals(item) {
+  return item.goals.filter((goal) => {
+    const step = processCards.find((process) => process.key === goal)
+    return step ? !hasArtifact(step) : true
+  })
+}
+
+function resolveAllGoals() {
+  return processCards.filter((item) => !hasArtifact(item)).map((item) => item.key)
+}
+
+function isProcessRunning(item) {
+  return runningGoals().includes(item.key)
+}
+
 function getProcessStatus(item) {
-  if (processingKey.value === item.key || processingKey.value === 'all') return '处理中'
+  if (isProcessRunning(item)) return '处理中'
   if (hasArtifact(item)) return '已处理'
   return '未处理'
 }
@@ -246,31 +276,85 @@ function statusType(status) {
 async function load() {
   loading.value = true
   try {
-    const [p, a] = await Promise.all([
+    const [p, a, task] = await Promise.all([
       api.get(`/papers/${paperId.value}`),
       api.get(`/artifacts/paper/${paperId.value}`),
+      api.get(`/agents/papers/${paperId.value}/running`),
     ])
     paper.value = p.data
     artifacts.value = a.data
+    runningTask.value = task.data.task_id ? task.data : null
+    if (runningTask.value) startPolling()
   } finally {
     loading.value = false
   }
 }
 
+async function loadRunningTask() {
+  const { data } = await api.get(`/agents/papers/${paperId.value}/running`)
+  runningTask.value = data.task_id ? data : null
+  if (runningTask.value) startPolling()
+}
+
+function startPolling() {
+  if (pollTimer) return
+  pollTimer = window.setInterval(pollRunningTask, 3000)
+}
+
+function stopPolling() {
+  if (!pollTimer) return
+  window.clearInterval(pollTimer)
+  pollTimer = null
+}
+
+async function pollRunningTask() {
+  if (!runningTask.value?.task_id) {
+    stopPolling()
+    return
+  }
+  try {
+    const { data: task } = await api.get(`/agents/tasks/${runningTask.value.task_id}`)
+    if (task.status === 'pending' || task.status === 'running') return
+
+    stopPolling()
+    runningTask.value = null
+    processingKey.value = ''
+    await load()
+    if (task.status === 'failed') {
+      ElMessage.error(task.error_message || '处理失败')
+    }
+  } catch {
+    stopPolling()
+  }
+}
+
 async function run(goals, key = '') {
   if (running.value) return
+  const effectiveGoals = goals
+  if (!effectiveGoals.length) {
+    ElMessage.info('对应结果已生成，无需重复处理')
+    return
+  }
   running.value = true
   processingKey.value = key
   if (key && key !== 'all') selectedProcessKey.value = key
   try {
-    const { data } = await api.post('/agents/pipeline', { paper_id: paperId.value, goals })
+    const { data } = await api.post('/agents/pipeline', { paper_id: paperId.value, goals: effectiveGoals })
     lastTaskId.value = data.task_id
     ElMessage.success(data.message)
     activeTab.value = 'artifacts'
-    setTimeout(async () => {
+
+    if (data.data?.already_completed) {
       await load()
-      if (processingKey.value === key) processingKey.value = ''
-    }, 2000)
+      processingKey.value = ''
+      return
+    }
+
+    await loadRunningTask()
+    if (!runningTask.value && data.task_id) {
+      runningTask.value = { task_id: data.task_id, status: 'pending', goals: effectiveGoals }
+      startPolling()
+    }
   } catch (e) {
     processingKey.value = ''
     throw e
@@ -299,6 +383,7 @@ function dlPpt() {
 }
 
 onMounted(load)
+onUnmounted(stopPolling)
 </script>
 
 <style scoped>

@@ -46,6 +46,34 @@ async def get_task(task_id: int, db: AsyncSession = Depends(get_db)):
     return task
 
 
+@router.get("/papers/{paper_id}/running")
+async def get_running_pipeline_task(paper_id: int, db: AsyncSession = Depends(get_db)):
+    paper = await db.get(Paper, paper_id)
+    if not paper:
+        raise HTTPException(404, "论文不存在")
+
+    result = await db.execute(
+        select(AgentTask)
+        .where(
+            AgentTask.paper_id == paper_id,
+            AgentTask.task_type == "full_pipeline",
+            AgentTask.status.in_([TaskStatus.pending, TaskStatus.running]),
+        )
+        .order_by(AgentTask.created_at.desc())
+        .limit(1)
+    )
+    task = result.scalar_one_or_none()
+    if not task:
+        return {"task_id": None, "status": None, "goals": []}
+
+    payload = task.input_payload or {}
+    return {
+        "task_id": task.id,
+        "status": task.status.value,
+        "goals": payload.get("goals") or [],
+    }
+
+
 @router.post("/qa", response_model=MessageResponse)
 async def start_qa(body: QARequest, db: AsyncSession = Depends(get_db)):
     paper = await db.get(Paper, body.paper_id)
