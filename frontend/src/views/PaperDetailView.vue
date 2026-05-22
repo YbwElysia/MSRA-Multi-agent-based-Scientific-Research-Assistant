@@ -1,5 +1,5 @@
 <template>
-  <div v-loading="loading">
+  <div v-loading="loading" class="detail-page">
     <el-page-header @back="$router.push('/papers')" class="mb">
       <template #content>
         <span class="detail-title">文献处理工作台</span>
@@ -18,105 +18,123 @@
       </div>
     </section>
 
-    <el-row :gutter="20">
-      <el-col :span="8">
-        <el-card class="work-card" shadow="never">
-          <template #header>
-            <span>文献处理</span>
-          </template>
+    <el-card class="work-card" shadow="never">
+      <template #header>
+        <div class="work-header">
+          <span>文献处理</span>
           <el-button
             type="primary"
-            class="full-action"
             :loading="isPipelineRunning"
             :disabled="isPipelineRunning"
             @click="run(resolveAllGoals(), 'all')"
           >
             一键处理
           </el-button>
-          <div class="process-list">
-            <div
-              v-for="item in processCards"
-              :key="item.title"
-              class="process-item"
-              :class="[processStatusClass(item), { active: selectedProcessKey === item.key }]"
-              @click="selectProcess(item.key)"
-            >
+        </div>
+      </template>
+
+      <div class="process-grid">
+        <div
+          v-for="item in processCards"
+          :key="item.title"
+          class="process-item"
+          :class="[processStatusClass(item), { active: selectedProcessKey === item.key }]"
+          @click="selectProcess(item.key)"
+        >
+          <div>
+            <div class="process-head">
+              <div class="process-title">{{ item.title }}</div>
+              <el-tag :type="statusType(getProcessStatus(item))" size="small">
+                {{ getProcessStatus(item) }}
+              </el-tag>
+            </div>
+            <p>{{ item.desc }}</p>
+          </div>
+          <el-button
+            size="small"
+            :loading="isProcessRunning(item)"
+            :disabled="isPipelineRunning && !isProcessRunning(item)"
+            @click.stop="run(resolveGoals(item), item.key)"
+          >
+            {{ item.action }}
+          </el-button>
+        </div>
+      </div>
+    </el-card>
+
+    <el-card class="workspace-card" shadow="never">
+      <el-tabs v-model="activeTab">
+        <el-tab-pane label="处理结果" name="artifacts">
+          <div class="result-panel">
+            <div class="result-head">
               <div>
-                <div class="process-head">
-                  <div class="process-title">{{ item.title }}</div>
-                  <el-tag :type="statusType(getProcessStatus(item))" size="small">
-                    {{ getProcessStatus(item) }}
-                  </el-tag>
-                </div>
-                <p>{{ item.desc }}</p>
+                <h3>{{ selectedProcess.title }}</h3>
+                <p>{{ selectedProcess.desc }}</p>
               </div>
-              <el-button
-                size="small"
-                :loading="isProcessRunning(item)"
-                :disabled="isPipelineRunning && !isProcessRunning(item)"
-                @click.stop="run(resolveGoals(item), item.key)"
-              >
-                {{ item.action }}
-              </el-button>
+              <el-tag :type="statusType(getProcessStatus(selectedProcess))">
+                {{ getProcessStatus(selectedProcess) }}
+              </el-tag>
+            </div>
+
+            <div class="result-body">
+              <aside class="result-toc">
+                <div class="toc-title">结果目录</div>
+                <el-empty v-if="!markdownHeadings.length" description="暂无目录" :image-size="56" />
+                <template v-else>
+                  <button
+                    v-for="heading in markdownHeadings"
+                    :key="heading.id"
+                    class="toc-item"
+                    :class="`level-${heading.level}`"
+                    @click="scrollToHeading(heading.id)"
+                  >
+                    {{ heading.text }}
+                  </button>
+                </template>
+              </aside>
+
+              <div class="result-scroll">
+                <el-empty
+                  v-if="!selectedArtifact && !isSelectedProcessing"
+                  :description="`暂无${selectedProcess.title}结果，请点击上方“${selectedProcess.action}”`"
+                />
+                <div v-else-if="isSelectedProcessing" class="result-loading danger">
+                  <el-icon class="is-loading" :size="22"><Loading /></el-icon>
+                  <span>正在生成{{ selectedProcess.title }}结果...</span>
+                </div>
+                <div v-else class="result-content">
+                  <div class="result-title">{{ selectedArtifact.title }}</div>
+                  <div class="markdown-body" v-html="renderedSelectedMarkdown" />
+                  <el-button
+                    v-if="selectedArtifact.artifact_type === 'presentation'"
+                    link
+                    type="primary"
+                    @click="dlPpt"
+                  >
+                    下载 PPTX
+                  </el-button>
+                </div>
+              </div>
             </div>
           </div>
-        </el-card>
-      </el-col>
+        </el-tab-pane>
 
-      <el-col :span="16">
-        <el-card class="workspace-card" shadow="never">
-          <el-tabs v-model="activeTab">
-            <el-tab-pane label="处理结果" name="artifacts">
-              <div class="result-head">
-                <div>
-                  <h3>{{ selectedProcess.title }}</h3>
-                  <p>{{ selectedProcess.desc }}</p>
-                </div>
-                <el-tag :type="statusType(getProcessStatus(selectedProcess))">
-                  {{ getProcessStatus(selectedProcess) }}
-                </el-tag>
-              </div>
-
-              <el-empty
-                v-if="!selectedArtifact && !isSelectedProcessing"
-                :description="`暂无${selectedProcess.title}结果，请点击左侧“${selectedProcess.action}”`"
-              />
-              <div v-else-if="isSelectedProcessing" class="result-loading danger">
-                <el-icon class="is-loading" :size="22"><Loading /></el-icon>
-                <span>正在生成{{ selectedProcess.title }}结果...</span>
-              </div>
-              <div v-else class="result-content">
-                <div class="result-title">{{ selectedArtifact.title }}</div>
-                <div class="markdown-body" v-html="md(selectedArtifact.content)" />
-                <el-button
-                  v-if="selectedArtifact.artifact_type === 'presentation'"
-                  link
-                  type="primary"
-                  @click="dlPpt"
-                >
-                  下载 PPTX
-                </el-button>
-              </div>
-            </el-tab-pane>
-
-            <el-tab-pane label="RAG 问答" name="qa">
-              <div class="qa-panel">
-                <el-input
-                  v-model="question"
-                  type="textarea"
-                  :rows="4"
-                  placeholder="这篇工作的核心创新是什么？"
-                />
-                <div class="qa-actions">
-                  <el-button type="success" :loading="asking" @click="ask">提问</el-button>
-                </div>
-                <div v-if="answer" class="answer markdown-body" v-html="md(answer)" />
-              </div>
-            </el-tab-pane>
-          </el-tabs>
-        </el-card>
-      </el-col>
-    </el-row>
+        <el-tab-pane label="RAG 问答" name="qa">
+          <div class="qa-panel">
+            <el-input
+              v-model="question"
+              type="textarea"
+              :rows="4"
+              placeholder="这篇工作的核心创新是什么？"
+            />
+            <div class="qa-actions">
+              <el-button type="success" :loading="asking" @click="ask">提问</el-button>
+            </div>
+            <div v-if="answer" class="answer markdown-body" v-html="md(answer)" />
+          </div>
+        </el-tab-pane>
+      </el-tabs>
+    </el-card>
   </div>
 </template>
 
@@ -186,10 +204,10 @@ const selectedProcess = computed(
 )
 
 const selectedArtifact = computed(() => latestArtifactFor(selectedProcess.value))
-
 const isSelectedProcessing = computed(() => isProcessRunning(selectedProcess.value))
-
 const isPipelineRunning = computed(() => Boolean(runningTask.value) || running.value)
+const markdownHeadings = computed(() => extractMarkdownHeadings(selectedArtifact.value?.content || ''))
+const renderedSelectedMarkdown = computed(() => md(withHeadingAnchors(selectedArtifact.value?.content || '')))
 
 function formatTime(value) {
   if (!value) return '-'
@@ -208,6 +226,68 @@ function hasArtifact(item) {
 
 function matchesArtifact(item, artifact) {
   return item.artifactTypes.includes(artifact.artifact_type)
+}
+
+function extractMarkdownHeadings(content) {
+  const headings = []
+  let inCodeBlock = false
+
+  content.split('\n').forEach((line, index) => {
+    const trimmed = line.trim()
+    if (trimmed.startsWith('```')) {
+      inCodeBlock = !inCodeBlock
+      return
+    }
+    if (inCodeBlock) return
+
+    const match = /^(#{2,3})\s+(.+)$/.exec(trimmed)
+    if (!match) return
+
+    const text = match[2].replace(/[#*_`]/g, '').trim()
+    if (!isTocHeading(text)) return
+
+    headings.push({
+      id: `result-heading-${index}`,
+      level: match[1].length,
+      text,
+    })
+  })
+
+  return headings
+}
+
+function isTocHeading(text) {
+  if (!text) return false
+  if (text.length > 48) return false
+  const textWithoutNumbering = text.replace(/^\d+(?:\.\d+)*\s+/, '')
+  const textWithoutPaths = textWithoutNumbering.replace(/\([^)]*\.[^)]*\)/g, '')
+  if (/[。！？；;!?]/.test(textWithoutPaths) && text.length > 24) return false
+  if (/^(因此|所以|例如|其中|此外|然后|同时|如果|为了|通过|由于)/.test(text)) return false
+  return true
+}
+
+function headingLineMap(content) {
+  return new Map(extractMarkdownHeadings(content).map((heading) => {
+    const line = Number(heading.id.replace('result-heading-', ''))
+    return [line, heading]
+  }))
+}
+
+function withHeadingAnchors(content) {
+  const headingByLine = headingLineMap(content)
+  return content
+    .split('\n')
+    .map((line, index) => {
+      const heading = headingByLine.get(index)
+      if (!heading) return line
+      return `<span id="${heading.id}" class="heading-anchor"></span>\n${line}`
+    })
+    .join('\n')
+}
+
+function scrollToHeading(id) {
+  const target = document.getElementById(id)
+  if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
 function latestArtifactFor(item) {
@@ -376,6 +456,11 @@ onUnmounted(stopPolling)
 </script>
 
 <style scoped>
+.detail-page {
+  min-height: calc(100vh - 104px);
+  display: flex;
+  flex-direction: column;
+}
 .mb { margin-bottom: 20px; }
 .mt { margin-top: 16px; }
 .mt-sm { margin-top: 10px; }
@@ -400,14 +485,39 @@ onUnmounted(stopPolling)
 .workspace-card {
   border-radius: var(--radius);
 }
-.full-action {
-  width: 100%;
-  margin-bottom: 14px;
+.work-card {
+  margin-bottom: 16px;
 }
-.process-list {
+.workspace-card {
+  flex: 1;
+  min-height: 620px;
+}
+.workspace-card :deep(.el-card__body) {
+  height: 100%;
+  box-sizing: border-box;
+}
+.workspace-card :deep(.el-tabs) {
+  height: 100%;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+}
+.workspace-card :deep(.el-tabs__content) {
+  flex: 1;
+  min-height: 0;
+}
+.workspace-card :deep(.el-tab-pane) {
+  height: 100%;
+}
+.work-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.process-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
 .process-item {
   display: flex;
@@ -458,12 +568,19 @@ onUnmounted(stopPolling)
   display: flex;
   justify-content: flex-end;
 }
+.result-panel {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
 .result-head {
   display: flex;
   justify-content: space-between;
   gap: 16px;
   align-items: flex-start;
   margin-bottom: 16px;
+  flex-shrink: 0;
 }
 .result-head h3 {
   margin: 0 0 6px;
@@ -479,11 +596,59 @@ onUnmounted(stopPolling)
   align-items: center;
   justify-content: center;
   gap: 10px;
-  min-height: 180px;
+  min-height: 100%;
   color: var(--muted);
 }
 .result-loading.danger {
   color: #f56c6c;
+}
+.result-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 14px;
+}
+.result-toc {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  padding: 12px;
+  overflow: auto;
+}
+.toc-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+.toc-item {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+  padding: 6px 6px;
+  border-radius: 6px;
+}
+.toc-item:hover {
+  color: var(--primary);
+  background: #f1f5f9;
+}
+.toc-item.level-2 {
+  padding-left: 16px;
+}
+.toc-item.level-3 {
+  padding-left: 28px;
+  font-size: 12px;
+}
+.result-scroll {
+  min-height: 0;
+  overflow: auto;
+  padding-right: 6px;
 }
 .result-content {
   border: 1px solid var(--border);
@@ -494,6 +659,10 @@ onUnmounted(stopPolling)
 .result-title {
   font-weight: 600;
   margin-bottom: 12px;
+}
+.result-content :deep(.heading-anchor) {
+  display: block;
+  scroll-margin-top: 12px;
 }
 .answer {
   padding: 16px;
