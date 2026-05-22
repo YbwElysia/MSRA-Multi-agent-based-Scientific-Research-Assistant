@@ -3,6 +3,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 const routes = [
   { path: '/', name: 'home', component: () => import('../views/HomeView.vue') },
   { path: '/papers', name: 'papers', component: () => import('../views/PapersView.vue') },
+  { path: '/papers/:id/source', name: 'paper-source', component: () => import('../views/PaperSourceView.vue') },
   { path: '/papers/:id', name: 'paper-detail', component: () => import('../views/PaperDetailView.vue') },
   { path: '/tracker', name: 'tracker', component: () => import('../views/TrackerView.vue') },
   // Task trace feature hidden from the frontend.

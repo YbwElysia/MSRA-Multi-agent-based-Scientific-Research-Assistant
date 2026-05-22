@@ -2,12 +2,14 @@ import shutil
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
-from sqlalchemy import select
+from fastapi.responses import FileResponse
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.models.entities import Paper, PaperSource
+from app.core.paths import get_data_dir
+from app.models.entities import AgentTask, AgentTrace, Artifact, Paper, PaperSource
 from app.schemas.common import MessageResponse, PaperDetail, PaperOut
 from app.services.arxiv_service import fetch_arxiv_papers
 from app.services.background import parse_paper_pdf_task
@@ -27,6 +29,27 @@ async def get_paper(paper_id: int, db: AsyncSession = Depends(get_db)):
     if not paper:
         raise HTTPException(404, "论文不存在")
     return paper
+
+
+@router.get("/{paper_id}/source")
+async def get_paper_source(paper_id: int, db: AsyncSession = Depends(get_db)):
+    paper = await db.get(Paper, paper_id)
+    if not paper:
+        raise HTTPException(404, "论文不存在")
+    if paper.source != PaperSource.upload or not paper.file_path:
+        raise HTTPException(404, "暂无可查看的上传源文件")
+
+    path = Path(paper.file_path)
+    if not path.exists() or not path.is_file():
+        raise HTTPException(404, "源文件不存在")
+    if path.suffix.lower() != ".pdf":
+        raise HTTPException(400, "仅支持查看 PDF 源文件")
+
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{path.name}"'},
+    )
 
 
 @router.post("/upload", response_model=MessageResponse)
@@ -83,3 +106,37 @@ async def import_from_arxiv(arxiv_id: str, db: AsyncSession = Depends(get_db)):
 @router.post("/search-arxiv")
 async def search_arxiv(query: str, max_results: int = 10):
     return fetch_arxiv_papers(query, max_results)
+
+
+@router.delete("/{paper_id}", response_model=MessageResponse)
+async def delete_paper(paper_id: int, db: AsyncSession = Depends(get_db)):
+    paper = await db.get(Paper, paper_id)
+    if not paper:
+        raise HTTPException(404, "论文不存在")
+
+    file_path = Path(paper.file_path) if paper.file_path else None
+
+    task_rows = await db.execute(select(AgentTask.id).where(AgentTask.paper_id == paper_id))
+    task_ids = list(task_rows.scalars().all())
+    if task_ids:
+        await db.execute(delete(AgentTrace).where(AgentTrace.task_id.in_(task_ids)))
+        await db.execute(delete(AgentTask).where(AgentTask.id.in_(task_ids)))
+
+    await db.execute(delete(Artifact).where(Artifact.paper_id == paper_id))
+    await db.delete(paper)
+    await db.commit()
+
+    if file_path and file_path.exists() and file_path.is_file():
+        try:
+            file_path.unlink()
+        except OSError:
+            pass
+
+    rag_path = get_data_dir() / "rag_index" / f"paper_{paper_id}.json"
+    if rag_path.exists() and rag_path.is_file():
+        try:
+            rag_path.unlink()
+        except OSError:
+            pass
+
+    return MessageResponse(message="删除成功")
