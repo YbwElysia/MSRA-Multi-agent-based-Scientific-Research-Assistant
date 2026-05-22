@@ -28,6 +28,7 @@ class Paper(Base):
     abstract: Mapped[str | None] = mapped_column(Text, nullable=True)
     arxiv_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     source: Mapped[PaperSource] = mapped_column(Enum(PaperSource), default=PaperSource.upload)
+    category: Mapped[str] = mapped_column(String(64), default="未分类")
     file_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     parsed_markdown: Mapped[str | None] = mapped_column(Text, nullable=True)
     parse_status: Mapped[str] = mapped_column(String(32), default="pending")

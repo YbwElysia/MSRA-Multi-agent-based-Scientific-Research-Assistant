@@ -68,6 +68,30 @@ async def start_qa(body: QARequest, db: AsyncSession = Depends(get_db)):
     return MessageResponse(message="RAG + Analyst 智能体问答已完成", task_id=task.id)
 
 
+@router.get("/paper/{paper_id}/active-task")
+async def get_active_pipeline_task(paper_id: int, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(
+        select(AgentTask)
+        .where(
+            AgentTask.paper_id == paper_id,
+            AgentTask.task_type == "full_pipeline",
+            AgentTask.status.in_([TaskStatus.pending, TaskStatus.running]),
+        )
+        .order_by(AgentTask.created_at.desc())
+        .limit(1)
+    )
+    task = result.scalar_one_or_none()
+    if not task:
+        return {"task": None}
+    return {
+        "task": {
+            "id": task.id,
+            "status": task.status.value,
+            "goals": (task.input_payload or {}).get("goals") or [],
+        }
+    }
+
+
 @router.post("/pipeline", response_model=MessageResponse)
 async def start_pipeline(
     body: PipelineRequest,

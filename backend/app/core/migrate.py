@@ -1,9 +1,9 @@
-"""SQLite 轻量迁移 — 旧库缺列时自动补齐，避免 500。"""
+"""Small SQLite migrations for existing local desktop databases."""
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
-import app.models.entities  # noqa: F401 — 注册 TrackedPaper 等表到 metadata
+import app.models.entities  # noqa: F401 - register ORM models in metadata
 
 from app.core.database import Base
 
@@ -30,13 +30,11 @@ def _add_column_if_missing(conn: Connection, table: str, column: str, ddl: str) 
 
 
 def run_sqlite_migrations(conn: Connection) -> None:
-    """在 create_all 之后执行，为已有表补列。"""
+    Base.metadata.create_all(conn)
     _add_column_if_missing(conn, "subscriptions", "seen_arxiv_ids", "seen_arxiv_ids JSON")
     _add_column_if_missing(conn, "digests", "meta", "meta JSON")
     _add_column_if_missing(conn, "digests", "subscription_id", "subscription_id INTEGER")
-
-    # 确保所有 ORM 表存在（含 tracked_papers）
-    Base.metadata.create_all(conn)
+    _add_column_if_missing(conn, "papers", "category", "category VARCHAR(64) DEFAULT '未分类'")
 
 
 def migrate_schema(connection: Connection) -> None:

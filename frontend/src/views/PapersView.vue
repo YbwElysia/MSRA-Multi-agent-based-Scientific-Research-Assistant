@@ -24,6 +24,10 @@
           class="paper-search"
           @keyup.enter="handleSearch"
         />
+        <el-select v-model="categoryFilter" class="category-filter" placeholder="全部分类">
+          <el-option label="全部分类" value="" />
+          <el-option v-for="category in categories" :key="category" :label="category" :value="category" />
+        </el-select>
         <el-button type="primary" :icon="Search" @click="handleSearch">搜索</el-button>
         <el-button @click="resetSearch">重置</el-button>
       </div>
@@ -35,6 +39,20 @@
     <el-table :data="pagedPapers" v-loading="loading" stripe class="paper-table">
       <el-table-column prop="id" label="ID" width="72" />
       <el-table-column prop="title" label="标题" show-overflow-tooltip min-width="280" />
+      <el-table-column prop="category" label="分类" width="170">
+        <template #default="{ row }">
+          <el-select
+            :model-value="row.category || '未分类'"
+            filterable
+            allow-create
+            default-first-option
+            size="small"
+            @change="updateCategory(row, $event)"
+          >
+            <el-option v-for="category in categories" :key="category" :label="category" :value="category" />
+          </el-select>
+        </template>
+      </el-table-column>
       <el-table-column prop="source" label="来源" width="90">
         <template #default="{ row }">
           <el-tag size="small" effect="plain">{{ row.source }}</el-tag>
@@ -52,9 +70,10 @@
           {{ formatTime(row.created_at) }}
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="100" fixed="right">
+      <el-table-column label="操作" width="150" fixed="right">
         <template #default="{ row }">
           <el-button type="primary" link @click="$router.push(`/papers/${row.id}`)">分析</el-button>
+          <el-button type="danger" link :icon="Delete" @click="deletePaper(row)">删除</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -81,8 +100,8 @@
 
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
-import { Link, Refresh, Search, Upload } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Delete, Link, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import api from '../api/client'
 
 const papers = ref([])
@@ -91,18 +110,25 @@ const arxivVisible = ref(false)
 const arxivId = ref('')
 const searchInput = ref('')
 const searchKeyword = ref('')
+const categoryFilter = ref('')
 const currentPage = ref(1)
 const pageSize = ref(10)
 
+const categories = computed(() => {
+  const values = papers.value.map((paper) => paper.category || '未分类')
+  return Array.from(new Set(['未分类', ...values])).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+})
+
 const filteredPapers = computed(() => {
   const keyword = searchKeyword.value.trim().toLowerCase()
-  if (!keyword) return papers.value
-
-  return papers.value.filter((paper) =>
-    [paper.title, paper.authors, paper.arxiv_id, paper.source, paper.parse_status]
+  return papers.value.filter((paper) => {
+    const category = paper.category || '未分类'
+    if (categoryFilter.value && category !== categoryFilter.value) return false
+    if (!keyword) return true
+    return [paper.title, paper.authors, paper.arxiv_id, paper.source, paper.parse_status, category]
       .filter(Boolean)
       .some((value) => String(value).toLowerCase().includes(keyword))
-  )
+  })
 })
 
 const pagedPapers = computed(() => {
@@ -110,7 +136,7 @@ const pagedPapers = computed(() => {
   return filteredPapers.value.slice(start, start + pageSize.value)
 })
 
-watch(pageSize, () => {
+watch([pageSize, categoryFilter], () => {
   currentPage.value = 1
 })
 
@@ -122,6 +148,7 @@ function handleSearch() {
 function resetSearch() {
   searchInput.value = ''
   searchKeyword.value = ''
+  categoryFilter.value = ''
   currentPage.value = 1
 }
 
@@ -158,7 +185,38 @@ async function importArxiv() {
   await api.post('/papers/from-arxiv', null, { params: { arxiv_id: arxivId.value } })
   ElMessage.success('导入成功')
   arxivVisible.value = false
+  arxivId.value = ''
   load()
+}
+
+async function updateCategory(row, category) {
+  const nextCategory = String(category || '').trim() || '未分类'
+  const previous = row.category || '未分类'
+  if (nextCategory === previous) return
+  row.category = nextCategory
+  try {
+    await api.patch(`/papers/${row.id}/category`, { category: nextCategory })
+    ElMessage.success('分类已更新')
+  } catch (e) {
+    row.category = previous
+    ElMessage.error(e?.message || '分类更新失败')
+  }
+}
+
+async function deletePaper(row) {
+  await ElMessageBox.confirm(
+    `确定删除《${row.title}》吗？相关任务、成果和本地文件也会一起删除。`,
+    '删除文献',
+    {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+    }
+  )
+  await api.delete(`/papers/${row.id}`)
+  ElMessage.success('文献已删除')
+  await load()
 }
 
 onMounted(load)
@@ -188,7 +246,10 @@ onMounted(load)
   min-width: 0;
 }
 .paper-search {
-  width: 360px;
+  width: 320px;
+}
+.category-filter {
+  width: 150px;
 }
 .result-count {
   color: var(--muted);

@@ -38,6 +38,7 @@ class PaperOut(BaseModel):
     abstract: str | None
     arxiv_id: str | None
     source: str
+    category: str = "未分类"
     parse_status: str
     created_at: datetime
 
@@ -46,6 +47,10 @@ class PaperOut(BaseModel):
 
 class PaperDetail(PaperOut):
     parsed_markdown: str | None = None
+
+
+class PaperCategoryUpdate(BaseModel):
+    category: str = Field(default="未分类", max_length=64)
 
 
 class SubscriptionCreate(BaseModel):

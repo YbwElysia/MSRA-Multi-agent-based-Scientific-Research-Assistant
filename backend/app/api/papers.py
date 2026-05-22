@@ -2,13 +2,13 @@ import shutil
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.models.entities import Paper, PaperSource
-from app.schemas.common import MessageResponse, PaperDetail, PaperOut
+from app.models.entities import AgentTask, AgentTrace, Artifact, Paper, PaperSource
+from app.schemas.common import MessageResponse, PaperCategoryUpdate, PaperDetail, PaperOut
 from app.services.arxiv_service import fetch_arxiv_papers
 from app.services.background import parse_paper_pdf_task
 
@@ -27,6 +27,58 @@ async def get_paper(paper_id: int, db: AsyncSession = Depends(get_db)):
     if not paper:
         raise HTTPException(404, "论文不存在")
     return paper
+
+
+@router.patch("/{paper_id}/category", response_model=PaperOut)
+async def update_paper_category(
+    paper_id: int,
+    body: PaperCategoryUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    paper = await db.get(Paper, paper_id)
+    if not paper:
+        raise HTTPException(404, "论文不存在")
+    paper.category = body.category.strip() or "未分类"
+    await db.commit()
+    await db.refresh(paper)
+    return paper
+
+
+@router.delete("/{paper_id}", response_model=MessageResponse)
+async def delete_paper(paper_id: int, db: AsyncSession = Depends(get_db)):
+    paper = await db.get(Paper, paper_id)
+    if not paper:
+        raise HTTPException(404, "论文不存在")
+
+    task_ids = (
+        await db.execute(select(AgentTask.id).where(AgentTask.paper_id == paper_id))
+    ).scalars().all()
+    if task_ids:
+        await db.execute(delete(AgentTrace).where(AgentTrace.task_id.in_(task_ids)))
+    await db.execute(delete(AgentTask).where(AgentTask.paper_id == paper_id))
+    await db.execute(delete(Artifact).where(Artifact.paper_id == paper_id))
+    await db.delete(paper)
+    await db.commit()
+
+    if paper.file_path:
+        try:
+            Path(paper.file_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    settings = get_settings()
+    for path in [
+        settings.export_dir / f"paper_{paper_id}_presentation.pptx",
+        settings.export_dir / f"paper_{paper_id}_presentation.json",
+        settings.export_dir / f"paper_{paper_id}_presentation.md",
+        get_settings().upload_dir.parent / "rag_index" / f"paper_{paper_id}.json",
+    ]:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return MessageResponse(message="论文已删除")
 
 
 @router.post("/upload", response_model=MessageResponse)

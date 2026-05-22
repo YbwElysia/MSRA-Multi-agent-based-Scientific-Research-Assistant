@@ -37,7 +37,7 @@
               v-for="item in processCards"
               :key="item.title"
               class="process-item"
-              :class="{ active: selectedProcessKey === item.key }"
+              :class="[processStatusClass(item), { active: selectedProcessKey === item.key }]"
               @click="selectProcess(item.key)"
             >
               <div>
@@ -80,7 +80,7 @@
                 v-if="!selectedArtifact && !isSelectedProcessing"
                 :description="`暂无${selectedProcess.title}结果，请点击左侧“${selectedProcess.action}”`"
               />
-              <div v-else-if="isSelectedProcessing" class="result-loading">
+              <div v-else-if="isSelectedProcessing" class="result-loading danger">
                 <el-icon class="is-loading" :size="22"><Loading /></el-icon>
                 <span>正在生成{{ selectedProcess.title }}结果...</span>
               </div>
@@ -145,6 +145,7 @@ const answer = ref('')
 const lastTaskId = ref(null)
 const activeTab = ref('artifacts')
 const processingKey = ref('')
+const pollingTaskId = ref(null)
 const selectedProcessKey = ref('understand')
 
 const processCards = [
@@ -205,6 +206,17 @@ function formatTime(value) {
   })
 }
 
+function keyForGoals(goals = []) {
+  const goalSet = new Set(goals)
+  if (goalSet.has('understand') && goalSet.has('implement') && goalSet.has('code') && goalSet.has('present')) {
+    return 'all'
+  }
+  if (goalSet.has('code')) return 'code'
+  if (goalSet.has('present')) return 'present'
+  if (goalSet.has('implement')) return 'implement'
+  return 'understand'
+}
+
 function hasArtifact(item) {
   return Boolean(latestArtifactFor(item))
 }
@@ -236,40 +248,85 @@ function getProcessStatus(item) {
 
 function statusType(status) {
   if (status === '已处理') return 'success'
-  if (status === '处理中') return 'warning'
+  if (status === '处理中') return 'danger'
   return 'info'
+}
+
+function processStatusClass(item) {
+  const status = getProcessStatus(item)
+  if (status === '已处理') return 'is-complete'
+  if (status === '处理中') return 'is-running'
+  return ''
 }
 
 async function load() {
   loading.value = true
   try {
-    const [p, a] = await Promise.all([
+    const [p, a, active] = await Promise.all([
       api.get(`/papers/${paperId.value}`),
       api.get(`/artifacts/paper/${paperId.value}`),
+      api.get(`/agents/paper/${paperId.value}/active-task`),
     ])
     paper.value = p.data
     artifacts.value = a.data
+    if (active.data.task) {
+      resumeTask(active.data.task)
+    }
   } finally {
     loading.value = false
   }
 }
 
+async function waitForTask(taskId, key) {
+  for (let i = 0; i < 120; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    const { data } = await api.get(`/agents/tasks/${taskId}`)
+    if (data.status === 'completed') {
+      await load()
+      return
+    }
+    if (data.status === 'failed') {
+      throw new Error(data.error_message || '任务执行失败')
+    }
+    if (processingKey.value !== key) return
+  }
+  throw new Error('任务仍在执行，请稍后刷新查看结果')
+}
+
+function resumeTask(task) {
+  if (!task?.id || pollingTaskId.value === task.id) return
+  const key = keyForGoals(task.goals)
+  pollingTaskId.value = task.id
+  processingKey.value = key
+  if (key !== 'all') selectedProcessKey.value = key
+  waitForTask(task.id, key)
+    .catch((e) => ElMessage.error(e?.message || '任务执行失败'))
+    .finally(() => {
+      if (pollingTaskId.value === task.id) pollingTaskId.value = null
+      if (processingKey.value === key) processingKey.value = ''
+    })
+}
+
 async function run(goals, key = '') {
   if (processingKey.value) return
-  processingKey.value = key || 'all'
+  const currentKey = key || 'all'
+  processingKey.value = currentKey
   if (key && key !== 'all') selectedProcessKey.value = key
   try {
     const { data } = await api.post('/agents/pipeline', { paper_id: paperId.value, goals })
     lastTaskId.value = data.task_id
     ElMessage.success(data.message)
     activeTab.value = 'artifacts'
-    setTimeout(async () => {
+    if (data.task_id) {
+      await waitForTask(data.task_id, currentKey)
+    } else {
       await load()
-      if (processingKey.value === (key || 'all')) processingKey.value = ''
-    }, 2000)
+    }
   } catch (e) {
-    processingKey.value = ''
+    ElMessage.error(e?.message || '任务执行失败')
     throw e
+  } finally {
+    if (processingKey.value === currentKey) processingKey.value = ''
   }
 }
 
@@ -345,6 +402,14 @@ onMounted(load)
   border-color: var(--primary);
   background: #eef2ff;
 }
+.process-item.is-running {
+  border-color: #f56c6c;
+  background: #fef0f0;
+}
+.process-item.is-complete {
+  border-color: #67c23a;
+  background: #f0f9eb;
+}
 .process-head {
   display: flex;
   align-items: center;
@@ -393,6 +458,9 @@ onMounted(load)
   gap: 10px;
   min-height: 180px;
   color: var(--muted);
+}
+.result-loading.danger {
+  color: #f56c6c;
 }
 .result-content {
   border: 1px solid var(--border);
