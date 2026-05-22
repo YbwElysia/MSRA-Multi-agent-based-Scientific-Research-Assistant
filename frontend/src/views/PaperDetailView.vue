@@ -13,7 +13,7 @@
             <span>智能体流水线</span>
           </template>
           <el-space wrap>
-            <el-button type="primary" @click="run(['understand','implement','code','present'])">
+            <el-button type="primary" :loading="running" :disabled="running" @click="run(['understand','implement','code','present'])">
               全链路
             </el-button>
             <el-button @click="run(['understand'])">理解</el-button>
@@ -73,6 +73,7 @@ const paperId = computed(() => Number(route.params.id))
 const paper = ref(null)
 const artifacts = ref([])
 const loading = ref(false)
+const running = ref(false)
 const question = ref('')
 const asking = ref(false)
 const answer = ref('')
@@ -95,10 +96,16 @@ async function load() {
 }
 
 async function run(goals) {
-  const { data } = await api.post('/agents/pipeline', { paper_id: paperId.value, goals })
-  lastTaskId.value = data.task_id
-  ElMessage.success(data.message)
-  setTimeout(load, 2000)
+  if (running.value) return
+  running.value = true
+  try {
+    const { data } = await api.post('/agents/pipeline', { paper_id: paperId.value, goals })
+    lastTaskId.value = data.task_id
+    ElMessage.success(data.message)
+    setTimeout(load, 2000)
+  } finally {
+    running.value = false
+  }
 }
 
 async function ask() {
