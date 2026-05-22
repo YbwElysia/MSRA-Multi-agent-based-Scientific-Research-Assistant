@@ -13,6 +13,20 @@ def _env_files() -> tuple[str, ...]:
     return tuple(str(p) for p in dict.fromkeys(files) if Path(p).is_file())
 
 
+def _read_env_value(key: str, env_files: tuple[str, ...]) -> str:
+    val = os.environ.get(key)
+    if val:
+        return val.strip().strip('"').strip("'")
+
+    prefix = f"{key}="
+    for env_file in env_files:
+        for line in Path(env_file).read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith(prefix):
+                return stripped[len(prefix) :].strip().strip('"').strip("'")
+    return ""
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file_encoding="utf-8", extra="ignore")
 
@@ -46,6 +60,12 @@ def get_settings() -> Settings:
 
     envs = _env_files()
     s = Settings(_env_file=envs if envs else None)
+    if not s.llm_api_key:
+        s.llm_api_key = _read_env_value("DEEPSEEK_API_KEY", envs)
+    if not _read_env_value("LLM_BASE_URL", envs):
+        s.llm_base_url = _read_env_value("DEEPSEEK_BASE_URL", envs) or s.llm_base_url
+    if not _read_env_value("LLM_MODEL", envs):
+        s.llm_model = _read_env_value("DEEPSEEK_MODEL", envs) or s.llm_model
     db = get_data_dir() / "dianzianli.db"
     s.database_url = f"sqlite+aiosqlite:///{db.as_posix()}"
     s.upload_dir = get_data_dir() / "uploads"

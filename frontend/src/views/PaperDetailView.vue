@@ -23,6 +23,7 @@
           <template #header>
             <span>文献处理</span>
           </template>
+<<<<<<< HEAD
           <el-button type="primary" class="full-action" @click="run(['understand','implement','code','present'], 'all')">
             一键处理
           </el-button>
@@ -49,6 +50,33 @@
                 @click.stop="run(item.goals, item.key)"
               >
                 {{ item.action }}
+=======
+          <el-space wrap>
+            <el-button type="primary" :loading="running" :disabled="running" @click="run(['understand','implement','code','present'])">
+              全链路
+            </el-button>
+            <el-button @click="run(['understand'])">理解</el-button>
+            <el-button @click="run(['understand','implement'])">实现提取</el-button>
+            <el-button @click="run(['understand','implement','code'])">代码</el-button>
+            <el-button @click="run(['understand','implement','present'])">讲解/PPT</el-button>
+          </el-space>
+        </el-card>
+
+        <el-card class="mt">
+          <template #header>RAG 问答</template>
+          <el-input v-model="question" type="textarea" :rows="2" placeholder="这篇工作的核心创新是什么？" />
+          <el-button type="success" class="mt-sm" :loading="asking" @click="ask">提问</el-button>
+          <div v-if="answer" class="answer markdown-body" v-html="md(answer)" />
+        </el-card>
+
+        <el-card v-if="artifacts.length" class="mt">
+          <template #header>生成成果</template>
+          <el-collapse>
+            <el-collapse-item v-for="a in artifacts" :key="a.id" :title="a.title">
+              <div class="markdown-body" v-html="md(a.content)" />
+              <el-button v-if="a.artifact_type === 'presentation'" link type="primary" @click="dlPpt">
+                下载 PPTX
+>>>>>>> 543fd7a90fc04751889b035deb1bbd613c980f78
               </el-button>
             </div>
           </div>
@@ -132,6 +160,7 @@ const paperId = computed(() => Number(route.params.id))
 const paper = ref(null)
 const artifacts = ref([])
 const loading = ref(false)
+const running = ref(false)
 const question = ref('')
 const asking = ref(false)
 const answer = ref('')
@@ -249,13 +278,20 @@ async function load() {
   }
 }
 
+<<<<<<< HEAD
 async function run(goals, key = '') {
   processingKey.value = key
   if (key && key !== 'all') selectedProcessKey.value = key
+=======
+async function run(goals) {
+  if (running.value) return
+  running.value = true
+>>>>>>> 543fd7a90fc04751889b035deb1bbd613c980f78
   try {
     const { data } = await api.post('/agents/pipeline', { paper_id: paperId.value, goals })
     lastTaskId.value = data.task_id
     ElMessage.success(data.message)
+<<<<<<< HEAD
     activeTab.value = 'artifacts'
     setTimeout(async () => {
       await load()
@@ -264,6 +300,11 @@ async function run(goals, key = '') {
   } catch (e) {
     processingKey.value = ''
     throw e
+=======
+    setTimeout(load, 2000)
+  } finally {
+    running.value = false
+>>>>>>> 543fd7a90fc04751889b035deb1bbd613c980f78
   }
 }
 

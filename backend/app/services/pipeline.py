@@ -1,4 +1,4 @@
-"""科研任务流水线 — 串联智能体图与持久化。"""
+"""Research task pipelines and persistence."""
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,6 +9,8 @@ from app.agents.state import ResearchState
 from app.agents.trace_logger import TraceLogger
 from app.models.entities import AgentTask, Artifact, Paper, TaskStatus
 from app.services.ppt_export import export_pptx
+
+
 async def _persist_traces(db: AsyncSession, task_id: int, traces: list[dict]) -> None:
     logger = TraceLogger(db, task_id)
     for t in traces:
@@ -19,6 +21,38 @@ async def _persist_traces(db: AsyncSession, task_id: int, traces: list[dict]) ->
             tool_calls=t.get("tool_calls"),
             output_summary=t.get("output"),
         )
+
+
+async def _upsert_artifact(
+    db: AsyncSession,
+    paper_id: int,
+    artifact_type: str,
+    title: str,
+    content: str,
+    meta: dict | None = None,
+) -> None:
+    result = await db.execute(
+        select(Artifact).where(
+            Artifact.paper_id == paper_id,
+            Artifact.artifact_type == artifact_type,
+        )
+    )
+    artifact = result.scalars().first()
+    if artifact:
+        artifact.title = title
+        artifact.content = content
+        artifact.meta = meta
+        return
+
+    db.add(
+        Artifact(
+            paper_id=paper_id,
+            artifact_type=artifact_type,
+            title=title,
+            content=content,
+            meta=meta,
+        )
+    )
 
 
 async def run_full_pipeline(
@@ -44,44 +78,41 @@ async def run_full_pipeline(
         await _persist_traces(db, task.id, final.get("traces") or [])
 
         if final.get("understanding"):
-            db.add(
-                Artifact(
-                    paper_id=paper.id,
-                    artifact_type="understanding",
-                    title="论文深度理解",
-                    content=final["understanding"],
-                )
+            await _upsert_artifact(
+                db,
+                paper.id,
+                "understanding",
+                "论文深度理解",
+                final["understanding"],
             )
         if final.get("implementation_notes"):
-            db.add(
-                Artifact(
-                    paper_id=paper.id,
-                    artifact_type="implementation",
-                    title="实现要点与复现摘要",
-                    content=final["implementation_notes"],
-                )
+            await _upsert_artifact(
+                db,
+                paper.id,
+                "implementation",
+                "实现要点与复现摘要",
+                final["implementation_notes"],
             )
         if final.get("code_skeleton"):
-            db.add(
-                Artifact(
-                    paper_id=paper.id,
-                    artifact_type="code",
-                    title="代码原型骨架",
-                    content=final["code_skeleton"],
-                )
+            await _upsert_artifact(
+                db,
+                paper.id,
+                "code",
+                "代码原型骨架",
+                final["code_skeleton"],
             )
+
         ppt_path = None
         if final.get("presentation"):
             pres = final["presentation"]
             content = pres.get("outline", "") + "\n\n" + pres.get("speech_script", "")
-            db.add(
-                Artifact(
-                    paper_id=paper.id,
-                    artifact_type="presentation",
-                    title="讲解与汇报材料",
-                    content=content,
-                    meta=pres,
-                )
+            await _upsert_artifact(
+                db,
+                paper.id,
+                "presentation",
+                "讲解与汇报材料",
+                content,
+                meta=pres,
             )
             ppt_path = export_pptx(paper.id, paper.title, pres)
 

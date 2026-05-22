@@ -17,7 +17,17 @@ async def list_by_paper(paper_id: int, db: AsyncSession = Depends(get_db)):
     r = await db.execute(
         select(Artifact).where(Artifact.paper_id == paper_id).order_by(Artifact.created_at.desc())
     )
-    return list(r.scalars().all())
+    artifacts = list(r.scalars().all())
+    latest_by_type: dict[str, Artifact] = {}
+    visible = []
+    for artifact in artifacts:
+        if artifact.artifact_type == "qa":
+            visible.append(artifact)
+            continue
+        if artifact.artifact_type not in latest_by_type:
+            latest_by_type[artifact.artifact_type] = artifact
+            visible.append(artifact)
+    return visible
 
 
 @router.get("/{artifact_id}", response_model=ArtifactOut)

@@ -1,11 +1,31 @@
+import asyncio
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session, get_db
-from app.models.entities import AgentTask, Paper, TaskStatus
+from app.models.entities import AgentTask, Artifact, Paper, TaskStatus
 from app.schemas.common import AgentTaskOut, MessageResponse, PipelineRequest, QARequest
 from app.services.pipeline import get_task_with_traces, run_full_pipeline, run_qa_task
+
 router = APIRouter()
+
+PIPELINE_ARTIFACTS = {
+    "understand": "understanding",
+    "implement": "implementation",
+    "code": "code",
+    "present": "presentation",
+}
+PIPELINE_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _paper_pipeline_lock(paper_id: int) -> asyncio.Lock:
+    lock = PIPELINE_LOCKS.get(paper_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        PIPELINE_LOCKS[paper_id] = lock
+    return lock
 
 
 async def _run_pipeline_background(task_id: int, goals: list[str]) -> None:
@@ -54,21 +74,66 @@ async def start_pipeline(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    """全链路智能体：理解 → 实现提取 → 代码 → 讲解。"""
+    """Start the full paper-analysis pipeline once per paper."""
     paper = await db.get(Paper, body.paper_id)
     if not paper:
         raise HTTPException(404, "论文不存在")
 
-    goals = body.goals or ["understand", "implement", "code", "present"]
-    task = AgentTask(
-        task_type="full_pipeline",
-        status=TaskStatus.pending,
-        paper_id=body.paper_id,
-        input_payload={"goals": goals},
-    )
-    db.add(task)
-    await db.commit()
-    await db.refresh(task)
+    async with _paper_pipeline_lock(body.paper_id):
+        goals = body.goals or ["understand", "implement", "code", "present"]
+        existing_task = await db.execute(
+            select(AgentTask)
+            .where(
+                AgentTask.paper_id == body.paper_id,
+                AgentTask.task_type == "full_pipeline",
+                AgentTask.status.in_([TaskStatus.pending, TaskStatus.running]),
+            )
+            .order_by(AgentTask.created_at.desc())
+            .limit(1)
+        )
+        if task := existing_task.scalar_one_or_none():
+            return MessageResponse(
+                message="该论文已有分析任务正在执行，已复用现有任务",
+                task_id=task.id,
+                data={"reused": True, "status": task.status.value},
+            )
+
+        required_types = {PIPELINE_ARTIFACTS[g] for g in goals if g in PIPELINE_ARTIFACTS}
+        if required_types:
+            artifact_rows = await db.execute(
+                select(Artifact.artifact_type).where(
+                    Artifact.paper_id == body.paper_id,
+                    Artifact.artifact_type.in_(required_types),
+                )
+            )
+            existing_types = set(artifact_rows.scalars().all())
+            if required_types.issubset(existing_types):
+                completed_task = await db.execute(
+                    select(AgentTask)
+                    .where(
+                        AgentTask.paper_id == body.paper_id,
+                        AgentTask.task_type == "full_pipeline",
+                        AgentTask.status == TaskStatus.completed,
+                    )
+                    .order_by(AgentTask.created_at.desc())
+                    .limit(1)
+                )
+                task = completed_task.scalar_one_or_none()
+                return MessageResponse(
+                    message="该论文已经生成过对应成果，本次不再重复分析",
+                    task_id=task.id if task else None,
+                    data={"reused": True, "already_completed": True},
+                )
+
+        task = AgentTask(
+            task_type="full_pipeline",
+            status=TaskStatus.pending,
+            paper_id=body.paper_id,
+            input_payload={"goals": goals},
+        )
+        db.add(task)
+        await db.commit()
+        await db.refresh(task)
 
     background_tasks.add_task(_run_pipeline_background, task.id, goals)
     return MessageResponse(
