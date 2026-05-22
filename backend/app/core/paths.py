@@ -1,0 +1,24 @@
+"""应用数据目录 — 开发环境与 PyInstaller 打包后均可用。"""
+
+import sys
+from pathlib import Path
+
+
+def get_project_root() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    # backend/app/core/paths.py -> 项目根 dianzianli
+    root = Path(__file__).resolve().parents[3]
+    if (root / "backend").is_dir():
+        return root
+    return Path.cwd()
+
+
+def get_data_dir() -> Path:
+    root = get_project_root()
+    data = root / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "uploads").mkdir(exist_ok=True)
+    (data / "exports").mkdir(exist_ok=True)
+    (data / "rag_index").mkdir(exist_ok=True)
+    return data

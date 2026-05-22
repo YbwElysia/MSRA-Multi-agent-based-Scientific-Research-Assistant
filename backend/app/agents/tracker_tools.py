@@ -1,0 +1,254 @@
+"""
+TrackerAgent 工具集 — 对应 DailyArXiv / arXivDigest 等「采集 + LLM 整理」思路。
+
+工具名称与职责：
+- arxiv_daily_fetch: 按关键词/分类拉取最新 arXiv（等同 Daily Papers 数据源）
+- papers_dedupe: 与订阅历史、文献库去重
+- papers_rank_cluster: 相关性排序与主题归类（LLM）
+- paper_brief_generate: 单篇「题目+核心问题+方法+贡献」简报（LLM）
+- library_recommend: 基于用户文献库的个性化推荐（LLM + 规则）
+- digest_compose: 合成日报/周报/热点趋势（LLM）
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from langchain_core.messages import HumanMessage, SystemMessage
+
+from app.core.llm import get_chat_llm
+from app.services.arxiv_service import fetch_arxiv_papers
+
+
+def tool_arxiv_daily_fetch(
+    keywords: str,
+    arxiv_category: str | None = None,
+    max_results: int = 20,
+) -> tuple[list[dict], dict]:
+    """工具：arxiv_daily_fetch — 从 arXiv 获取最新论文（类似 Daily Papers 数据源）。"""
+    query = keywords.strip() or "all"
+    papers = fetch_arxiv_papers(query, max_results=max_results, category=arxiv_category)
+    meta = {
+        "tool": "arxiv_daily_fetch",
+        "query": query,
+        "category": arxiv_category,
+        "count": len(papers),
+        "source": "arxiv API (papers sorted by submission date)",
+    }
+    return papers, meta
+
+
+def tool_papers_dedupe(
+    papers: list[dict],
+    seen_arxiv_ids: set[str],
+    library_arxiv_ids: set[str],
+) -> tuple[list[dict], dict]:
+    """工具：papers_dedupe — 去除已跟踪与已在文献库中的论文。"""
+    new_papers = []
+    skipped = []
+    for p in papers:
+        aid = p.get("arxiv_id", "")
+        if aid in seen_arxiv_ids:
+            skipped.append({"arxiv_id": aid, "reason": "subscription_seen"})
+        elif aid in library_arxiv_ids:
+            skipped.append({"arxiv_id": aid, "reason": "in_library"})
+        else:
+            new_papers.append(p)
+    meta = {
+        "tool": "papers_dedupe",
+        "input": len(papers),
+        "new": len(new_papers),
+        "skipped": len(skipped),
+        "skipped_detail": skipped[:10],
+    }
+    return new_papers, meta
+
+
+async def tool_papers_rank_cluster(
+    papers: list[dict],
+    interest_keywords: str,
+) -> tuple[list[dict], dict]:
+    """工具：papers_rank_cluster — LLM 主题归类与相关性打分排序。"""
+    if not papers:
+        return [], {"tool": "papers_rank_cluster", "count": 0}
+
+    llm = get_chat_llm()
+    compact = [
+        {
+            "arxiv_id": p["arxiv_id"],
+            "title": p["title"][:200],
+            "abstract": (p.get("abstract") or "")[:400],
+            "categories": p.get("categories", []),
+        }
+        for p in papers
+    ]
+    resp = await llm.ainvoke(
+        [
+            SystemMessage(
+                content=(
+                    "你是 TrackerAgent 的排序工具。根据用户研究方向，为每篇论文输出："
+                    "relevance_score(0-1)、topic_tags(列表)、rank(整数，1最相关)。"
+                    "返回 JSON 数组，与输入论文 arxiv_id 一一对应。"
+                )
+            ),
+            HumanMessage(
+                content=f"研究方向关键词: {interest_keywords}\n\n论文:\n{json.dumps(compact, ensure_ascii=False)}"
+            ),
+        ]
+    )
+    text = resp.content or "[]"
+    if "```" in text:
+        text = text.split("```")[1].replace("json", "").strip()
+    try:
+        scores = json.loads(text)
+        if isinstance(scores, dict):
+            scores = scores.get("papers", [])
+    except json.JSONDecodeError:
+        scores = []
+
+    score_map = {s.get("arxiv_id"): s for s in scores if isinstance(s, dict)}
+    enriched = []
+    for p in papers:
+        s = score_map.get(p["arxiv_id"], {})
+        enriched.append(
+            {
+                **p,
+                "relevance_score": float(s.get("relevance_score", 0.5)),
+                "topic_tags": s.get("topic_tags", []),
+                "rank": int(s.get("rank", 999)),
+            }
+        )
+    enriched.sort(key=lambda x: (x.get("rank", 999), -x.get("relevance_score", 0)))
+
+    topics: dict[str, int] = {}
+    for p in enriched:
+        for t in p.get("topic_tags") or []:
+            topics[t] = topics.get(t, 0) + 1
+
+    meta = {
+        "tool": "papers_rank_cluster",
+        "count": len(enriched),
+        "topic_distribution": topics,
+    }
+    return enriched, meta
+
+
+async def tool_paper_brief_generate(paper: dict) -> tuple[str, dict]:
+    """工具：paper_brief_generate — 生成结构化单篇简报。"""
+    llm = get_chat_llm(temperature=0.2)
+    resp = await llm.ainvoke(
+        [
+            SystemMessage(
+                content=(
+                    "你是 TrackerAgent 简报工具。为论文生成 Markdown 简报，必须包含四段：\n"
+                    "## 题目\n## 核心问题\n## 方法\n## 贡献\n"
+                    "每段 2-4 句，中文，客观准确。"
+                )
+            ),
+            HumanMessage(
+                content=(
+                    f"标题: {paper.get('title')}\n"
+                    f"作者: {paper.get('authors')}\n"
+                    f"摘要: {paper.get('abstract')}"
+                )
+            ),
+        ]
+    )
+    brief = resp.content or ""
+    meta = {"tool": "paper_brief_generate", "arxiv_id": paper.get("arxiv_id"), "chars": len(brief)}
+    return brief, meta
+
+
+async def tool_library_recommend(
+    candidate_papers: list[dict],
+    library_papers: list[dict],
+    top_k: int = 10,
+) -> tuple[list[dict], dict]:
+    """工具：library_recommend — 根据文献库兴趣推荐 arXiv 新论文。"""
+    if not candidate_papers:
+        return [], {"tool": "library_recommend", "count": 0}
+    if not library_papers:
+        return candidate_papers[:top_k], {
+            "tool": "library_recommend",
+            "note": "文献库为空，返回按时间排序的候选",
+            "count": min(top_k, len(candidate_papers)),
+        }
+
+    llm = get_chat_llm()
+    lib_compact = [
+        {"title": p.get("title", "")[:120], "abstract": (p.get("abstract") or "")[:300]}
+        for p in library_papers[:15]
+    ]
+    cand_compact = [
+        {"arxiv_id": p["arxiv_id"], "title": p["title"][:120], "abstract": (p.get("abstract") or "")[:300]}
+        for p in candidate_papers[:25]
+    ]
+    resp = await llm.ainvoke(
+        [
+            SystemMessage(
+                content=(
+                    "你是个性化推荐工具。根据用户文献库的研究兴趣，从候选 arXiv 论文中选出最相关的 top_k 篇。"
+                    "返回 JSON: {\"recommendations\": [{\"arxiv_id\",\"score\",\"reason\"}]}"
+                )
+            ),
+            HumanMessage(
+                content=f"文献库:\n{json.dumps(lib_compact, ensure_ascii=False)}\n\n候选:\n{json.dumps(cand_compact, ensure_ascii=False)}\n\ntop_k={top_k}"
+            ),
+        ]
+    )
+    text = resp.content or "{}"
+    if "```" in text:
+        text = text.split("```")[1].replace("json", "").strip()
+    try:
+        data = json.loads(text)
+        recs = data.get("recommendations", [])
+    except json.JSONDecodeError:
+        recs = []
+
+    rec_map = {r["arxiv_id"]: r for r in recs if "arxiv_id" in r}
+    ranked = []
+    for p in candidate_papers:
+        if p["arxiv_id"] in rec_map:
+            ranked.append({**p, "recommend_reason": rec_map[p["arxiv_id"]].get("reason"), "recommend_score": rec_map[p["arxiv_id"]].get("score")})
+    ranked.sort(key=lambda x: float(x.get("recommend_score") or 0), reverse=True)
+    if not ranked:
+        ranked = candidate_papers[:top_k]
+    meta = {"tool": "library_recommend", "library_size": len(library_papers), "picked": len(ranked[:top_k])}
+    return ranked[:top_k], meta
+
+
+async def tool_digest_compose(
+    papers: list[dict],
+    digest_type: str,
+    subscription_name: str,
+    interest_keywords: str,
+) -> tuple[str, dict]:
+    """工具：digest_compose — 生成日报/周报/热点趋势 Markdown。"""
+    llm = get_chat_llm(temperature=0.3)
+    briefs = "\n\n---\n\n".join(
+        f"### {p.get('title')}\n{p.get('brief_markdown') or p.get('abstract', '')[:500]}"
+        for p in papers[:12]
+    )
+    type_hint = {
+        "daily": "今日前沿日报：概览、分主题要点、值得精读的一篇",
+        "weekly": "本周前沿周报：周趋势、主题演化、重点论文清单",
+        "trends": "热点趋势观察：关键词热度、新兴方向、与上周对比",
+    }.get(digest_type, "科研前沿摘要")
+
+    resp = await llm.ainvoke(
+        [
+            SystemMessage(
+                content=f"你是 TrackerAgent 的 digest_compose 工具。生成{type_hint}，Markdown 格式，中文。"
+            ),
+            HumanMessage(
+                content=(
+                    f"订阅: {subscription_name}\n方向: {interest_keywords}\n"
+                    f"共 {len(papers)} 篇\n\n{briefs}"
+                )
+            ),
+        ]
+    )
+    content = resp.content or ""
+    meta = {"tool": "digest_compose", "digest_type": digest_type, "paper_count": len(papers)}
+    return content, meta

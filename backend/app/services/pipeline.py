@@ -1,0 +1,163 @@
+"""科研任务流水线 — 串联智能体图与持久化。"""
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.agents.graph import run_pipeline
+from app.agents.state import ResearchState
+from app.agents.trace_logger import TraceLogger
+from app.models.entities import AgentTask, Artifact, Paper, TaskStatus
+from app.services.ppt_export import export_pptx
+async def _persist_traces(db: AsyncSession, task_id: int, traces: list[dict]) -> None:
+    logger = TraceLogger(db, task_id)
+    for t in traces:
+        await logger.log(
+            agent_name=t.get("agent", "Unknown"),
+            action=t.get("action", "step"),
+            thought=t.get("thought"),
+            tool_calls=t.get("tool_calls"),
+            output_summary=t.get("output"),
+        )
+
+
+async def run_full_pipeline(
+    db: AsyncSession,
+    task: AgentTask,
+    paper: Paper,
+    goals: list[str],
+) -> dict:
+    task.status = TaskStatus.running
+    await db.commit()
+
+    try:
+        state: ResearchState = {
+            "paper_id": paper.id,
+            "paper_title": paper.title,
+            "paper_text": paper.parsed_markdown or paper.abstract or "",
+            "goals": goals,
+            "task_id": task.id,
+            "traces": [],
+        }
+        final = await run_pipeline(state)
+
+        await _persist_traces(db, task.id, final.get("traces") or [])
+
+        if final.get("understanding"):
+            db.add(
+                Artifact(
+                    paper_id=paper.id,
+                    artifact_type="understanding",
+                    title="论文深度理解",
+                    content=final["understanding"],
+                )
+            )
+        if final.get("implementation_notes"):
+            db.add(
+                Artifact(
+                    paper_id=paper.id,
+                    artifact_type="implementation",
+                    title="实现要点与复现摘要",
+                    content=final["implementation_notes"],
+                )
+            )
+        if final.get("code_skeleton"):
+            db.add(
+                Artifact(
+                    paper_id=paper.id,
+                    artifact_type="code",
+                    title="代码原型骨架",
+                    content=final["code_skeleton"],
+                )
+            )
+        ppt_path = None
+        if final.get("presentation"):
+            pres = final["presentation"]
+            content = pres.get("outline", "") + "\n\n" + pres.get("speech_script", "")
+            db.add(
+                Artifact(
+                    paper_id=paper.id,
+                    artifact_type="presentation",
+                    title="讲解与汇报材料",
+                    content=content,
+                    meta=pres,
+                )
+            )
+            ppt_path = export_pptx(paper.id, paper.title, pres)
+
+        task.status = TaskStatus.completed
+        task.result = {
+            "understanding": final.get("understanding"),
+            "implementation_notes": final.get("implementation_notes"),
+            "code_skeleton": final.get("code_skeleton"),
+            "presentation": final.get("presentation"),
+            "pptx_path": ppt_path,
+        }
+        await db.commit()
+        return task.result
+    except Exception as e:
+        task.status = TaskStatus.failed
+        task.error_message = str(e)
+        await db.commit()
+        raise
+
+
+async def run_qa_task(
+    db: AsyncSession,
+    task: AgentTask,
+    paper: Paper,
+    question: str,
+) -> dict:
+    task.status = TaskStatus.running
+    await db.commit()
+    logger = TraceLogger(db, task.id)
+
+    try:
+        from app.services.rag import get_paper_rag
+
+        rag = get_paper_rag()
+        if paper.parsed_markdown:
+            rag.index_paper(paper.id, paper.parsed_markdown)
+
+        await logger.log(
+            "RAGAgent",
+            "vector_retrieval",
+            thought=question,
+            tool_calls={"engine": "local_json", "embedding": "openai"},
+        )
+
+        answer, hits = await rag.answer_with_rag(paper.id, question, paper.title)
+        await logger.log(
+            "AnalystAgent",
+            "rag_answer",
+            output_summary=answer[:500],
+            tool_calls={"chunks_used": len(hits)},
+        )
+
+        db.add(
+            Artifact(
+                paper_id=paper.id,
+                artifact_type="qa",
+                title=f"问答: {question[:40]}",
+                content=answer,
+                meta={"chunks": hits},
+            )
+        )
+        task.status = TaskStatus.completed
+        task.result = {"answer": answer, "sources": hits}
+        await db.commit()
+        return task.result
+    except Exception as e:
+        task.status = TaskStatus.failed
+        task.error_message = str(e)
+        await db.commit()
+        raise
+
+
+async def get_task_with_traces(db: AsyncSession, task_id: int) -> AgentTask | None:
+    result = await db.execute(
+        select(AgentTask)
+        .where(AgentTask.id == task_id)
+        .options(selectinload(AgentTask.traces))
+    )
+    return result.scalar_one_or_none()
