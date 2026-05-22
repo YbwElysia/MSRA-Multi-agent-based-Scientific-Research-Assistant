@@ -65,7 +65,6 @@ const nav = [
   { path: '/tracker', label: '前沿跟踪', icon: 'TrendCharts' },
   // Task trace feature hidden from the frontend.
   // { path: '/tasks', label: '任务轨迹', icon: 'List' },
-  { path: '/architecture', label: '架构说明', icon: 'Connection' },
   { path: '/settings', label: '设置 (API Key)', icon: 'Setting' },
 ]
 

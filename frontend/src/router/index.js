@@ -9,7 +9,6 @@ const routes = [
   // Task trace feature hidden from the frontend.
   // { path: '/tasks', name: 'tasks', component: () => import('../views/TasksView.vue') },
   // { path: '/tasks/:id', name: 'task', component: () => import('../views/TaskView.vue') },
-  { path: '/architecture', name: 'architecture', component: () => import('../views/ArchitectureView.vue') },
   { path: '/settings', name: 'settings', component: () => import('../views/SettingsView.vue') },
 ]
 
