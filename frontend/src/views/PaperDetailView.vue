@@ -155,12 +155,7 @@ const processCards = [
     title: '全文理解',
     desc: '提炼研究问题、方法路线与核心贡献',
     action: '开始理解',
-<<<<<<< HEAD
-    artifactType: 'understanding',
-    artifactKeywords: ['理解'],
-=======
     artifactTypes: ['understanding'],
->>>>>>> ff38da460c700a3a01f8d55c05414a6a26866ae5
     goals: ['understand'],
   },
   {
@@ -168,12 +163,7 @@ const processCards = [
     title: '实现提取',
     desc: '整理复现要点、实验设置与关键模块',
     action: '提取实现',
-<<<<<<< HEAD
-    artifactType: 'implementation',
-    artifactKeywords: ['实现', '复现'],
-=======
     artifactTypes: ['implementation'],
->>>>>>> ff38da460c700a3a01f8d55c05414a6a26866ae5
     goals: ['understand', 'implement'],
   },
   {
@@ -181,12 +171,7 @@ const processCards = [
     title: '代码生成',
     desc: '生成项目骨架、伪代码或核心实现',
     action: '生成代码',
-<<<<<<< HEAD
-    artifactType: 'code',
-    artifactKeywords: ['代码'],
-=======
     artifactTypes: ['code'],
->>>>>>> ff38da460c700a3a01f8d55c05414a6a26866ae5
     goals: ['understand', 'implement', 'code'],
   },
   {
@@ -194,12 +179,7 @@ const processCards = [
     title: '讲解 / PPT',
     desc: '生成汇报提纲、演讲稿或 PPT 内容',
     action: '生成讲解',
-<<<<<<< HEAD
-    artifactType: 'presentation',
-    artifactKeywords: ['讲解', '汇报', 'PPT'],
-=======
     artifactTypes: ['presentation'],
->>>>>>> ff38da460c700a3a01f8d55c05414a6a26866ae5
     goals: ['understand', 'implement', 'present'],
   },
 ]
@@ -234,14 +214,7 @@ function hasArtifact(item) {
 }
 
 function matchesArtifact(item, artifact) {
-<<<<<<< HEAD
-  if (artifact.artifact_type === item.artifactType) return true
-  if (item.key === 'present' && artifact.artifact_type === 'presentation') return true
-  const title = artifact.title || ''
-  return item.artifactKeywords.some((keyword) => title.includes(keyword))
-=======
   return item.artifactTypes.includes(artifact.artifact_type)
->>>>>>> ff38da460c700a3a01f8d55c05414a6a26866ae5
 }
 
 function latestArtifactFor(item) {
@@ -309,7 +282,6 @@ async function load() {
   }
 }
 
-<<<<<<< HEAD
 async function loadRunningTask() {
   const { data } = await api.get(`/agents/papers/${paperId.value}/running`)
   runningTask.value = data.task_id ? data : null
@@ -357,11 +329,6 @@ async function run(goals, key = '') {
   }
   running.value = true
   processingKey.value = key
-=======
-async function run(goals, key = '') {
-  if (processingKey.value) return
-  processingKey.value = key || 'all'
->>>>>>> ff38da460c700a3a01f8d55c05414a6a26866ae5
   if (key && key !== 'all') selectedProcessKey.value = key
   try {
     const { data } = await api.post('/agents/pipeline', { paper_id: paperId.value, goals: effectiveGoals })
@@ -371,7 +338,6 @@ async function run(goals, key = '') {
 
     if (data.data?.already_completed) {
       await load()
-<<<<<<< HEAD
       processingKey.value = ''
       return
     }
@@ -386,13 +352,6 @@ async function run(goals, key = '') {
     throw e
   } finally {
     running.value = false
-=======
-      if (processingKey.value === (key || 'all')) processingKey.value = ''
-    }, 2000)
-  } catch (e) {
-    processingKey.value = ''
-    throw e
->>>>>>> ff38da460c700a3a01f8d55c05414a6a26866ae5
   }
 }
 
