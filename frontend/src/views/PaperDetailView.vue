@@ -1,148 +1,171 @@
+<!-- ybw [2026-05-23]: 完全重写为"左 PDF / 右 AI 问答"分栏阅读器
+  布局：
+    顶部工具栏（返回 + 标题 + 处理按钮 + PDF/文本切换）
+    ├── 左侧：PDF iframe（全高）或解析文本（可划选）
+    └── 右侧：RAG 问答 + Agent 处理结果
+  交互：
+    - 在"文本视图"选中文字 → 自动填入提问框（Zotero 式划线提问）
+    - 右侧 RAG 问答保持原有逻辑
+    - 右侧"处理结果"面板保持原有流水线逻辑
+-->
 <template>
-  <div v-loading="loading" class="detail-page">
-    <el-page-header @back="$router.push('/papers')" class="mb">
-      <template #content>
-        <span class="detail-title">文献处理工作台</span>
-      </template>
-    </el-page-header>
-
-    <section class="paper-hero">
-      <h1>{{ paper?.title || '论文详情' }}</h1>
-      <div class="paper-meta-line">
-        <el-tag size="small" effect="plain">{{ paper?.source || '-' }}</el-tag>
-        <el-tag size="small" effect="plain">{{ paper?.category || '未分类' }}</el-tag>
-        <el-tag :type="paper?.parse_status === 'completed' ? 'success' : 'info'" size="small">
-          {{ paper?.parse_status || '-' }}
-        </el-tag>
-        <span>上传时间 {{ formatTime(paper?.created_at) }}</span>
+  <div v-loading="loading" class="reader-shell">
+    <!-- ── 顶部工具栏 ── -->
+    <div class="reader-toolbar">
+      <button class="back-btn" @click="$router.push('/papers')" title="返回文献库">
+        <el-icon :size="15"><ArrowLeft /></el-icon>
+      </button>
+      <div class="toolbar-title" :title="paper?.title">{{ paper?.title || '论文阅读' }}</div>
+      <div class="toolbar-sep" />
+      <!-- 视图切换 -->
+      <div class="view-toggle">
+        <button :class="['vt-btn', { active: viewMode === 'pdf' }]" @click="viewMode = 'pdf'">PDF</button>
+        <button :class="['vt-btn', { active: viewMode === 'text' }]" @click="viewMode = 'text'">文本</button>
       </div>
-    </section>
+      <!-- 快捷处理 -->
+      <el-button size="small" :loading="isProcessRunning(processCards[0])"
+        :type="hasArtifact(processCards[0]) ? 'success' : 'default'"
+        @click="run(['understand'], 'understand')">理解</el-button>
+      <el-button size="small" :loading="isProcessRunning(processCards[2])"
+        :type="hasArtifact(processCards[2]) ? 'success' : 'default'"
+        @click="run(['understand','implement','code'], 'code')">代码</el-button>
+      <el-button size="small" :loading="isProcessRunning(processCards[3])"
+        :type="hasArtifact(processCards[3]) ? 'success' : 'default'"
+        @click="run(['understand','implement','present'], 'present')">PPT</el-button>
+      <el-button size="small" type="primary" :loading="isPipelineRunning"
+        @click="run(resolveAllGoals(), 'all')">一键处理</el-button>
+    </div>
 
-    <el-card class="work-card" shadow="never">
-      <template #header>
-        <div class="work-header">
-          <span>文献处理</span>
-          <el-button
-            type="primary"
-            :loading="isPipelineRunning"
-            :disabled="isPipelineRunning"
-            @click="run(resolveAllGoals(), 'all')"
-          >
-            一键处理
-          </el-button>
-        </div>
-      </template>
+    <!-- ── 分栏主体 ── -->
+    <div class="reader-body">
+      <!-- ── 左侧：PDF / 文本 ── -->
+      <div class="reader-left">
+        <!-- PDF 视图 -->
+        <iframe
+          v-if="viewMode === 'pdf'"
+          class="pdf-frame"
+          :src="pdfSrc"
+          title="论文原文"
+        />
 
-      <div class="process-grid">
+        <!-- ybw [2026-05-23]: 文本视图，支持划选文字自动填入提问框 -->
         <div
-          v-for="item in processCards"
-          :key="item.title"
-          class="process-item"
-          :class="[processStatusClass(item), { active: selectedProcessKey === item.key }]"
-          @click="selectProcess(item.key)"
+          v-else
+          class="text-view"
+          @mouseup="onTextSelect"
         >
-          <div>
-            <div class="process-head">
-              <div class="process-title">{{ item.title }}</div>
-              <el-tag :type="statusType(getProcessStatus(item))" size="small">
-                {{ getProcessStatus(item) }}
-              </el-tag>
-            </div>
-            <p>{{ item.desc }}</p>
-          </div>
-          <el-button
-            size="small"
-            :loading="isProcessRunning(item)"
-            :disabled="isPipelineRunning && !isProcessRunning(item)"
-            @click.stop="run(resolveGoals(item), item.key)"
-          >
-            {{ item.action }}
-          </el-button>
+          <div v-if="paper?.parsed_markdown"
+            class="markdown-body paper-text"
+            v-html="md(paper.parsed_markdown)"
+          />
+          <el-empty v-else description="论文尚未解析完成，请等待或重新上传 PDF" />
+        </div>
+
+        <!-- 提示 -->
+        <div v-if="viewMode === 'text'" class="view-hint">
+          <el-icon :size="12"><Select /></el-icon>
+          选中文字可自动填入右侧提问框
         </div>
       </div>
-    </el-card>
 
-    <el-card class="workspace-card" shadow="never">
-      <el-tabs v-model="activeTab">
-        <el-tab-pane label="处理结果" name="artifacts">
-          <div class="result-panel">
-            <div class="result-head">
-              <div>
-                <h3>{{ selectedProcess.title }}</h3>
-                <p>{{ selectedProcess.desc }}</p>
-              </div>
-              <el-tag :type="statusType(getProcessStatus(selectedProcess))">
-                {{ getProcessStatus(selectedProcess) }}
-              </el-tag>
-            </div>
+      <!-- ── 右侧：RAG 问答 + 处理结果 ── -->
+      <div class="reader-right">
 
-            <div class="result-body">
-              <aside class="result-toc">
-                <div class="toc-title">结果目录</div>
-                <el-empty v-if="!markdownHeadings.length" description="暂无目录" :image-size="56" />
-                <template v-else>
-                  <button
-                    v-for="heading in markdownHeadings"
-                    :key="heading.id"
-                    class="toc-item"
-                    :class="`level-${heading.level}`"
-                    @click="scrollToHeading(heading.id)"
-                  >
-                    {{ heading.text }}
-                  </button>
-                </template>
-              </aside>
-
-              <div class="result-scroll">
-                <el-empty
-                  v-if="!selectedArtifact && !isSelectedProcessing"
-                  :description="`暂无${selectedProcess.title}结果，请点击上方“${selectedProcess.action}”`"
-                />
-                <div v-else-if="isSelectedProcessing" class="result-loading danger">
-                  <el-icon class="is-loading" :size="22"><Loading /></el-icon>
-                  <span>正在生成{{ selectedProcess.title }}结果...</span>
-                </div>
-                <div v-else class="result-content">
-                  <div class="result-title">{{ selectedArtifact.title }}</div>
-                  <div class="markdown-body" v-html="renderedSelectedMarkdown" />
-                  <el-button
-                    v-if="selectedArtifact.artifact_type === 'presentation'"
-                    link
-                    type="primary"
-                    @click="dlPpt"
-                  >
-                    下载 PPTX
-                  </el-button>
-                </div>
-              </div>
-            </div>
+        <!-- RAG 问答区 -->
+        <div class="right-section">
+          <div class="section-title">
+            <el-icon :size="13"><ChatDotRound /></el-icon> RAG 问答
           </div>
-        </el-tab-pane>
 
-        <el-tab-pane label="RAG 问答" name="qa">
-          <div class="qa-panel">
-            <el-input
-              v-model="question"
-              type="textarea"
-              :rows="4"
-              placeholder="这篇工作的核心创新是什么？"
+          <!-- ybw [2026-05-23]: 划线引用块（从左侧文本选中自动带入）-->
+          <div v-if="selectedText" class="quote-block">
+            <span class="quote-badge">划线</span>
+            <p class="quote-text">{{ selectedText.slice(0, 120) }}{{ selectedText.length > 120 ? '…' : '' }}</p>
+            <button class="quote-clear" @click="selectedText = ''; question = ''">×</button>
+          </div>
+
+          <textarea
+            class="qa-input"
+            v-model="question"
+            :placeholder="selectedText ? '已自动填入划线内容，可直接提问…' : '提问，或在左侧选中文字后提问…'"
+            rows="3"
+          />
+          <button class="qa-send-btn" :disabled="!question.trim() || asking" @click="ask">
+            <el-icon v-if="asking" class="is-loading" :size="13"><Loading /></el-icon>
+            <el-icon v-else :size="13"><Promotion /></el-icon>
+            {{ asking ? '思考中…' : '提问' }}
+          </button>
+
+          <div v-if="answer" class="answer-block markdown-body" v-html="md(answer)" />
+        </div>
+
+        <!-- 处理结果区 -->
+        <div class="right-section flex-1">
+          <div class="section-title">
+            <el-icon :size="13"><Document /></el-icon>
+            处理结果
+            <span class="process-status" :class="{ running: isPipelineRunning }">
+              {{ isPipelineRunning ? '处理中…' : '' }}
+            </span>
+          </div>
+
+          <!-- 结果选择标签 -->
+          <div class="process-pills">
+            <button
+              v-for="item in processCards"
+              :key="item.key"
+              class="process-pill"
+              :class="{
+                done: hasArtifact(item),
+                running: isProcessRunning(item),
+                active: selectedProcessKey === item.key
+              }"
+              @click="selectedProcessKey = item.key"
+            >
+              <span class="pill-dot" />
+              {{ item.title }}
+            </button>
+          </div>
+
+          <!-- 结果内容 -->
+          <div class="artifact-body">
+            <el-empty
+              v-if="!selectedArtifact && !isSelectedProcessing"
+              :description="`点击上方「${selectedProcess.action}」开始处理`"
+              :image-size="60"
             />
-            <div class="qa-actions">
-              <el-button type="success" :loading="asking" @click="ask">提问</el-button>
+            <div v-else-if="isSelectedProcessing" class="running-hint">
+              <el-icon class="is-loading" :size="18"><Loading /></el-icon>
+              正在生成 {{ selectedProcess.title }}…
             </div>
-            <div v-if="answer" class="answer markdown-body" v-html="md(answer)" />
+            <div v-else>
+              <div class="artifact-title">{{ selectedArtifact.title }}</div>
+              <div class="markdown-body" v-html="renderedSelectedMarkdown" />
+              <el-button
+                v-if="selectedArtifact?.artifact_type === 'presentation'"
+                size="small"
+                type="primary"
+                link
+                @click="dlPpt"
+                style="margin-top:8px"
+              >
+                下载 PPTX
+              </el-button>
+            </div>
           </div>
-        </el-tab-pane>
-      </el-tabs>
-    </el-card>
+        </div>
+
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
+// ybw [2026-05-23]: 重写脚本，新增分栏阅读器逻辑（视图切换、文字划选）
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Loading } from '@element-plus/icons-vue'
+import { ArrowLeft, ChatDotRound, Document, Loading, Promotion, Select } from '@element-plus/icons-vue'
 import { marked } from 'marked'
 import api from '../api/client'
 
@@ -156,190 +179,74 @@ const question = ref('')
 const asking = ref(false)
 const answer = ref('')
 const lastTaskId = ref(null)
-const activeTab = ref('artifacts')
 const processingKey = ref('')
 const selectedProcessKey = ref('understand')
 const runningTask = ref(null)
+const viewMode = ref('pdf')   // 'pdf' | 'text'
+const selectedText = ref('')  // 划线文字
 let pollTimer = null
 
-const processCards = [
-  {
-    key: 'understand',
-    title: '全文理解',
-    desc: '提炼研究问题、方法路线与核心贡献',
-    action: '开始理解',
-    artifactTypes: ['understanding'],
-    goals: ['understand'],
-  },
-  {
-    key: 'implement',
-    title: '实现提取',
-    desc: '整理复现要点、实验设置与关键模块',
-    action: '提取实现',
-    artifactTypes: ['implementation'],
-    goals: ['understand', 'implement'],
-  },
-  {
-    key: 'code',
-    title: '代码生成',
-    desc: '生成项目骨架、伪代码或核心实现',
-    action: '生成代码',
-    artifactTypes: ['code'],
-    goals: ['understand', 'implement', 'code'],
-  },
-  {
-    key: 'present',
-    title: '讲解 / PPT',
-    desc: '生成汇报提纲、演讲稿或 PPT 内容',
-    action: '生成讲解',
-    artifactTypes: ['presentation'],
-    goals: ['understand', 'implement', 'present'],
-  },
-]
-
+const pdfSrc = computed(() => `${api.defaults.baseURL}/papers/${paperId.value}/source`)
 const md = (t) => marked.parse(t || '')
 
-const selectedProcess = computed(
-  () => processCards.find((item) => item.key === selectedProcessKey.value) || processCards[0]
-)
+const processCards = [
+  { key: 'understand', title: '全文理解', desc: '提炼研究问题、方法路线与核心贡献', action: '开始理解', artifactTypes: ['understanding'], goals: ['understand'] },
+  { key: 'implement', title: '实现提取', desc: '整理复现要点、实验设置与关键模块', action: '提取实现', artifactTypes: ['implementation'], goals: ['understand', 'implement'] },
+  { key: 'code',      title: '代码生成', desc: '生成项目骨架、伪代码或核心实现',   action: '生成代码', artifactTypes: ['code'],           goals: ['understand', 'implement', 'code'] },
+  { key: 'present',   title: '讲解 / PPT', desc: '生成汇报提纲、演讲稿或 PPT 内容', action: '生成讲解', artifactTypes: ['presentation'],   goals: ['understand', 'implement', 'present'] },
+]
 
-const selectedArtifact = computed(() => latestArtifactFor(selectedProcess.value))
+const selectedProcess    = computed(() => processCards.find(i => i.key === selectedProcessKey.value) || processCards[0])
+const selectedArtifact   = computed(() => latestArtifactFor(selectedProcess.value))
 const isSelectedProcessing = computed(() => isProcessRunning(selectedProcess.value))
-const isPipelineRunning = computed(() => Boolean(runningTask.value) || running.value)
-const markdownHeadings = computed(() => extractMarkdownHeadings(selectedArtifact.value?.content || ''))
+const isPipelineRunning  = computed(() => Boolean(runningTask.value) || running.value)
 const renderedSelectedMarkdown = computed(() => md(withHeadingAnchors(selectedArtifact.value?.content || '')))
 
-function formatTime(value) {
-  if (!value) return '-'
-  return new Date(value).toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  })
+// ybw [2026-05-23]: 划线文字处理 — mouseup 时读取 window.getSelection()，自动填入问题
+function onTextSelect() {
+  const sel = window.getSelection()
+  const text = sel?.toString().trim()
+  if (text && text.length > 5) {
+    selectedText.value = text
+    question.value = `请解释以下内容：${text.slice(0, 100)}${text.length > 100 ? '…' : ''}`
+  }
 }
 
-function hasArtifact(item) {
-  return Boolean(latestArtifactFor(item))
-}
-
-function matchesArtifact(item, artifact) {
-  return item.artifactTypes.includes(artifact.artifact_type)
-}
-
-function extractMarkdownHeadings(content) {
-  const headings = []
-  let inCodeBlock = false
-
-  content.split('\n').forEach((line, index) => {
-    const trimmed = line.trim()
-    if (trimmed.startsWith('```')) {
-      inCodeBlock = !inCodeBlock
-      return
-    }
-    if (inCodeBlock) return
-
-    const match = /^(#{2,3})\s+(.+)$/.exec(trimmed)
-    if (!match) return
-
-    const text = match[2].replace(/[#*_`]/g, '').trim()
-    if (!isTocHeading(text)) return
-
-    headings.push({
-      id: `result-heading-${index}`,
-      level: match[1].length,
-      text,
-    })
-  })
-
-  return headings
-}
-
-function isTocHeading(text) {
-  if (!text) return false
-  if (text.length > 48) return false
-  const textWithoutNumbering = text.replace(/^\d+(?:\.\d+)*\s+/, '')
-  const textWithoutPaths = textWithoutNumbering.replace(/\([^)]*\.[^)]*\)/g, '')
-  if (/[。！？；;!?]/.test(textWithoutPaths) && text.length > 24) return false
-  if (/^(因此|所以|例如|其中|此外|然后|同时|如果|为了|通过|由于)/.test(text)) return false
-  return true
-}
-
-function headingLineMap(content) {
-  return new Map(extractMarkdownHeadings(content).map((heading) => {
-    const line = Number(heading.id.replace('result-heading-', ''))
-    return [line, heading]
-  }))
-}
-
-function withHeadingAnchors(content) {
-  const headingByLine = headingLineMap(content)
-  return content
-    .split('\n')
-    .map((line, index) => {
-      const heading = headingByLine.get(index)
-      if (!heading) return line
-      return `<span id="${heading.id}" class="heading-anchor"></span>\n${line}`
-    })
-    .join('\n')
-}
-
-function scrollToHeading(id) {
-  const target = document.getElementById(id)
-  if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' })
-}
-
+function hasArtifact(item) { return Boolean(latestArtifactFor(item)) }
+function matchesArtifact(item, artifact) { return item.artifactTypes.includes(artifact.artifact_type) }
 function latestArtifactFor(item) {
-  return artifacts.value
-    .filter((artifact) => matchesArtifact(item, artifact))
-    .sort((a, b) => {
-      const bTime = new Date(b.created_at || 0).getTime()
-      const aTime = new Date(a.created_at || 0).getTime()
-      return bTime - aTime
-    })[0]
-}
-
-function selectProcess(key) {
-  selectedProcessKey.value = key
-  activeTab.value = 'artifacts'
+  return artifacts.value.filter(a => matchesArtifact(item, a))
+    .sort((a, b) => new Date(b.created_at||0) - new Date(a.created_at||0))[0]
 }
 
 function runningGoals() {
   if (runningTask.value?.goals?.length) return runningTask.value.goals
-  if (processingKey.value === 'all') return ['understand', 'implement', 'code', 'present']
+  if (processingKey.value === 'all') return ['understand','implement','code','present']
   return processingKey.value ? [processingKey.value] : []
 }
+function isProcessRunning(item) { return runningGoals().includes(item.key) }
+function resolveGoals(item)    { return item.goals }
+function resolveAllGoals()     { return ['understand','implement','code','present'] }
 
-function resolveGoals(item) {
-  return item.goals
+function extractMarkdownHeadings(content) {
+  const headings = []; let inCode = false
+  content.split('\n').forEach((line, i) => {
+    const t = line.trim()
+    if (t.startsWith('```')) { inCode = !inCode; return }
+    if (inCode) return
+    const m = /^(#{2,3})\s+(.+)$/.exec(t)
+    if (!m) return
+    const text = m[2].replace(/[#*_`]/g, '').trim()
+    if (text && text.length <= 48) headings.push({ id: `rh-${i}`, level: m[1].length, text })
+  })
+  return headings
 }
-
-function resolveAllGoals() {
-  return ['understand', 'implement', 'code', 'present']
-}
-
-function isProcessRunning(item) {
-  return runningGoals().includes(item.key)
-}
-
-function getProcessStatus(item) {
-  if (isProcessRunning(item)) return '处理中'
-  if (hasArtifact(item)) return '已处理'
-  return '未处理'
-}
-
-function statusType(status) {
-  if (status === '已处理') return 'success'
-  if (status === '处理中') return 'danger'
-  return 'info'
-}
-
-function processStatusClass(item) {
-  const status = getProcessStatus(item)
-  if (status === '已处理') return 'is-complete'
-  if (status === '处理中') return 'is-running'
-  return ''
+function withHeadingAnchors(content) {
+  const map = new Map(extractMarkdownHeadings(content).map(h => [Number(h.id.replace('rh-', '')), h]))
+  return content.split('\n').map((line, i) => {
+    const h = map.get(i)
+    return h ? `<span id="${h.id}" class="heading-anchor"></span>\n${line}` : line
+  }).join('\n')
 }
 
 async function load() {
@@ -369,64 +276,39 @@ function startPolling() {
   if (pollTimer) return
   pollTimer = window.setInterval(pollRunningTask, 3000)
 }
-
 function stopPolling() {
   if (!pollTimer) return
-  window.clearInterval(pollTimer)
-  pollTimer = null
+  window.clearInterval(pollTimer); pollTimer = null
 }
 
 async function pollRunningTask() {
-  if (!runningTask.value?.task_id) {
-    stopPolling()
-    return
-  }
+  if (!runningTask.value?.task_id) { stopPolling(); return }
   try {
     const { data: task } = await api.get(`/agents/tasks/${runningTask.value.task_id}`)
     if (task.status === 'pending' || task.status === 'running') return
-
-    stopPolling()
-    runningTask.value = null
-    processingKey.value = ''
+    stopPolling(); runningTask.value = null; processingKey.value = ''
     await load()
-    if (task.status === 'failed') {
-      ElMessage.error(task.error_message || '处理失败')
-    }
-  } catch {
-    stopPolling()
-  }
+    if (task.status === 'failed') ElMessage.error(task.error_message || '处理失败')
+  } catch { stopPolling() }
 }
 
 async function run(goals, key = '') {
   if (running.value || runningTask.value) return
-  const effectiveGoals = goals
-  if (!effectiveGoals.length) {
-    ElMessage.info('对应结果已生成，无需重复处理')
-    return
-  }
-  running.value = true
-  processingKey.value = key
+  if (!goals.length) { ElMessage.info('对应结果已生成，无需重复处理'); return }
+  running.value = true; processingKey.value = key
   if (key && key !== 'all') selectedProcessKey.value = key
   try {
-    const { data } = await api.post('/agents/pipeline', { paper_id: paperId.value, goals: effectiveGoals })
+    const { data } = await api.post('/agents/pipeline', { paper_id: paperId.value, goals })
     lastTaskId.value = data.task_id
     ElMessage.success(data.message)
-    activeTab.value = 'artifacts'
-
-    if (data.data?.already_completed) {
-      await load()
-      processingKey.value = ''
-      return
-    }
-
+    if (data.data?.already_completed) { await load(); processingKey.value = ''; return }
     await loadRunningTask()
     if (!runningTask.value && data.task_id) {
-      runningTask.value = { task_id: data.task_id, status: 'pending', goals: effectiveGoals }
+      runningTask.value = { task_id: data.task_id, status: 'pending', goals }
       startPolling()
     }
   } catch (e) {
     ElMessage.error(e?.message || '任务执行失败')
-    throw e
   } finally {
     running.value = false
   }
@@ -437,14 +319,10 @@ async function ask() {
   asking.value = true
   try {
     const { data } = await api.post('/agents/qa', { paper_id: paperId.value, question: question.value })
-    lastTaskId.value = data.task_id
     const t = await api.get(`/agents/tasks/${data.task_id}`)
-    answer.value = t.data.result?.answer || '处理中...'
-    activeTab.value = 'qa'
+    answer.value = t.data.result?.answer || '处理中…'
     load()
-  } finally {
-    asking.value = false
-  }
+  } finally { asking.value = false }
 }
 
 function dlPpt() {
@@ -456,218 +334,238 @@ onUnmounted(stopPolling)
 </script>
 
 <style scoped>
-.detail-page {
-  min-height: calc(100vh - 104px);
+/* ── 整体布局：全高分栏 ── */
+/* ybw [2026-05-23]: 使用 flex column 撑满父容器高度（.main-wrap 提供 flex 上下文） */
+.reader-shell {
   display: flex;
   flex-direction: column;
-}
-.mb { margin-bottom: 20px; }
-.mt { margin-top: 16px; }
-.mt-sm { margin-top: 10px; }
-.detail-title { font-weight: 600; max-width: 600px; display: inline-block; }
-.paper-hero {
-  margin-bottom: 20px;
-}
-.paper-hero h1 {
-  margin: 0 0 10px;
-  font-size: 22px;
-  line-height: 1.35;
-}
-.paper-meta-line {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  color: var(--muted);
-  font-size: 13px;
-}
-.work-card,
-.workspace-card {
-  border-radius: var(--radius);
-}
-.work-card {
-  margin-bottom: 16px;
-}
-.workspace-card {
-  flex: 1;
-  min-height: 620px;
-}
-.workspace-card :deep(.el-card__body) {
   height: 100%;
-  box-sizing: border-box;
-}
-.workspace-card :deep(.el-tabs) {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-}
-.workspace-card :deep(.el-tabs__content) {
-  flex: 1;
   min-height: 0;
+  background: var(--bg);
+  margin: -24px -28px; /* 抵消 .main 的 padding，实现全宽 */
 }
-.workspace-card :deep(.el-tab-pane) {
-  height: 100%;
-}
-.work-header {
+
+/* ── 顶部工具栏 ── */
+.reader-toolbar {
+  height: 48px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-}
-.process-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-.process-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #fff;
-  cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease;
-}
-.process-item.active {
-  border-color: var(--primary);
-  background: #eef2ff;
-}
-.process-item.is-running {
-  border-color: #f56c6c;
-  background: #fef0f0;
-}
-.process-item.is-complete {
-  border-color: #67c23a;
-  background: #f0f9eb;
-}
-.process-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 4px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
 }
-.process-title {
-  font-weight: 600;
-}
-.process-item p {
-  margin: 0;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.45;
-}
-.qa-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.qa-actions {
-  display: flex;
-  justify-content: flex-end;
-}
-.result-panel {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-.result-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  align-items: flex-start;
-  margin-bottom: 16px;
+.back-btn {
+  width: 30px; height: 30px;
+  display: flex; align-items: center; justify-content: center;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); cursor: pointer;
+  color: var(--text-secondary);
+  transition: background 0.12s;
   flex-shrink: 0;
 }
-.result-head h3 {
-  margin: 0 0 6px;
-  font-size: 16px;
+.back-btn:hover { background: #f0f0f0; }
+.toolbar-title {
+  flex: 1; min-width: 0;
+  font-size: 13.5px; font-weight: 600; color: #0f0f0f;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.result-head p {
-  margin: 0;
-  color: var(--muted);
-  font-size: 13px;
-}
-.result-loading {
+.toolbar-sep { width: 1px; height: 20px; background: var(--border); flex-shrink: 0; }
+.view-toggle {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  min-height: 100%;
-  color: var(--muted);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow: hidden;
+  flex-shrink: 0;
 }
-.result-loading.danger {
-  color: #f56c6c;
+.vt-btn {
+  padding: 4px 12px; border: none; background: transparent;
+  font-size: 12px; font-weight: 500; color: var(--text-secondary);
+  cursor: pointer; transition: background 0.12s, color 0.12s;
 }
-.result-body {
+.vt-btn.active { background: var(--surface); color: #0f0f0f; font-weight: 600; }
+
+/* ── 分栏主体 ── */
+.reader-body {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
-  gap: 14px;
+  grid-template-columns: 1fr 360px;
+  overflow: hidden;
 }
-.result-toc {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #fff;
-  padding: 12px;
-  overflow: auto;
+
+/* ── 左侧：PDF / 文本 ── */
+.reader-left {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-right: 1px solid var(--border);
 }
-.toc-title {
-  font-size: 13px;
-  font-weight: 600;
+.pdf-frame {
+  flex: 1;
+  border: 0;
+  width: 100%;
+  background: #f5f5f5;
+}
+.text-view {
+  flex: 1;
+  overflow-y: auto;
+  padding: 24px 32px;
+}
+.paper-text { font-size: 14px; line-height: 1.8; color: var(--text); }
+/* 划线选中高亮 */
+.paper-text ::selection {
+  background: #fef08a;
+  color: #0f0f0f;
+}
+.view-hint {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 16px;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--bg-secondary);
+  border-top: 1px solid var(--border-light);
+}
+
+/* ── 右侧：问答 + 结果 ── */
+.reader-right {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  gap: 0;
+}
+
+.right-section {
+  border-bottom: 1px solid var(--border-light);
+  padding: 14px 16px;
+  flex-shrink: 0;
+}
+.right-section.flex-1 {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  flex-shrink: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f0f0f;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
   margin-bottom: 10px;
 }
-.toc-item {
-  display: block;
-  width: 100%;
-  border: 0;
-  background: transparent;
+.process-status {
+  font-size: 11px;
+  font-weight: 400;
   color: var(--muted);
-  cursor: pointer;
-  font-size: 13px;
-  line-height: 1.4;
-  text-align: left;
-  padding: 6px 6px;
-  border-radius: 6px;
 }
-.toc-item:hover {
-  color: var(--primary);
-  background: #f1f5f9;
+.process-status.running { color: #f97316; }
+
+/* 划线引用块 */
+.quote-block {
+  position: relative;
+  background: #fefce8;
+  border-left: 3px solid #fbbf24;
+  border-radius: 0 8px 8px 0;
+  padding: 8px 32px 8px 12px;
+  margin-bottom: 8px;
 }
-.toc-item.level-2 {
-  padding-left: 16px;
+.quote-badge {
+  font-size: 10px; font-weight: 700; color: #92400e;
+  background: #fde68a; padding: 1px 6px; border-radius: 4px;
+  margin-bottom: 4px; display: inline-block;
 }
-.toc-item.level-3 {
-  padding-left: 28px;
-  font-size: 12px;
+.quote-text { font-size: 12.5px; color: #78350f; margin: 4px 0 0; line-height: 1.5; }
+.quote-clear {
+  position: absolute; top: 6px; right: 8px;
+  border: none; background: transparent; cursor: pointer;
+  color: #92400e; font-size: 14px; line-height: 1;
 }
-.result-scroll {
-  min-height: 0;
-  overflow: auto;
-  padding-right: 6px;
+
+/* Q&A 输入 */
+.qa-input {
+  width: 100%; resize: none; border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px 12px; font-size: 13px;
+  font-family: inherit; color: var(--text); background: var(--surface);
+  line-height: 1.55; box-sizing: border-box; margin-bottom: 8px;
+  transition: box-shadow 0.12s;
 }
-.result-content {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 16px;
-  background: #fff;
+.qa-input:focus { outline: none; box-shadow: 0 0 0 2px rgba(26,26,26,0.1); }
+.qa-send-btn {
+  display: flex; align-items: center; gap: 5px;
+  padding: 7px 16px; border: none; border-radius: 9px;
+  background: #1a1a1a; color: #fff; font-size: 13px; font-weight: 600;
+  cursor: pointer; transition: background 0.12s;
 }
-.result-title {
-  font-weight: 600;
-  margin-bottom: 12px;
-}
-.result-content :deep(.heading-anchor) {
-  display: block;
-  scroll-margin-top: 12px;
-}
-.answer {
-  padding: 16px;
-  background: #f8fafc;
+.qa-send-btn:hover:not(:disabled) { background: #333; }
+.qa-send-btn:disabled { background: #ccc; cursor: not-allowed; }
+
+.answer-block {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--bg-secondary);
   border-radius: 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-light);
+  font-size: 13px;
+  line-height: 1.65;
 }
+
+/* 处理结果胶囊 */
+.process-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.process-pill {
+  display: flex; align-items: center; gap: 5px;
+  padding: 5px 11px; border: 1px solid var(--border); border-radius: 20px;
+  background: var(--surface); font-size: 12px; font-weight: 500; color: #3a3a3a;
+  cursor: pointer; transition: all 0.12s;
+}
+.process-pill:hover { border-color: #aaa; }
+.process-pill.active { border-color: #1a1a1a; background: #f5f5f5; font-weight: 600; color: #0f0f0f; }
+.process-pill.done { border-color: #22c55e; color: #16a34a; }
+.process-pill.running { border-color: #f97316; color: #f97316; }
+.pill-dot {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: var(--border); flex-shrink: 0;
+}
+.process-pill.done .pill-dot { background: #22c55e; }
+.process-pill.running .pill-dot { background: #f97316; animation: pulse 1s infinite; }
+@keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:0.4; } }
+
+.artifact-body {
+  flex: 1; min-height: 0; overflow-y: auto;
+}
+.artifact-title {
+  font-size: 13px; font-weight: 600; color: #0f0f0f; margin-bottom: 10px;
+}
+.running-hint {
+  display: flex; align-items: center; gap: 8px;
+  color: var(--muted); font-size: 13px; padding: 20px 0;
+}
+.heading-anchor { display: block; scroll-margin-top: 8px; }
+
+/* Markdown */
+.markdown-body :deep(h1), .markdown-body :deep(h2), .markdown-body :deep(h3) {
+  margin: 12px 0 5px; font-weight: 600; color: #0f0f0f;
+}
+.markdown-body :deep(p) { margin: 6px 0; line-height: 1.65; }
+.markdown-body :deep(code) {
+  background: var(--bg-secondary); padding: 2px 5px; border-radius: 4px;
+  font-size: 12.5px; font-family: monospace;
+}
+.markdown-body :deep(pre) {
+  background: #f5f5f5; border-radius: 8px; padding: 12px; overflow-x: auto; margin: 8px 0;
+}
+.markdown-body :deep(pre code) { background: transparent; padding: 0; }
+.markdown-body :deep(ul), .markdown-body :deep(ol) { padding-left: 20px; margin: 6px 0; }
+.markdown-body :deep(li) { margin: 3px 0; line-height: 1.6; }
 </style>

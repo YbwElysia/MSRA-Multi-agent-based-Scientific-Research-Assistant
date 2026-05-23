@@ -135,3 +135,42 @@ class Artifact(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     paper: Mapped[Paper] = relationship(back_populates="artifacts")
+
+
+# ybw [2026-05-23]: 新增多轮对话模型，支持 MainAgent 全局对话功能
+class Conversation(Base):
+    """全局对话会话，每条会话对应一段与 MainAgent 的多轮交互。"""
+
+    __tablename__ = "conversations"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    title: Mapped[str] = mapped_column(String(256), default="新对话")
+    # 关联的论文（可选，RAG 上下文用）
+    paper_id: Mapped[int | None] = mapped_column(ForeignKey("papers.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    messages: Mapped[list["ConversationMessage"]] = relationship(
+        back_populates="conversation", cascade="all, delete-orphan", order_by="ConversationMessage.id"
+    )
+
+
+# ybw [2026-05-23]: 对话消息模型，记录每轮 user/assistant 消息及处理该消息的 Agent 名称
+class ConversationMessage(Base):
+    """单条对话消息，role 为 user / assistant / system。"""
+
+    __tablename__ = "conversation_messages"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("conversations.id"), index=True)
+    role: Mapped[str] = mapped_column(String(16))  # user / assistant / system
+    content: Mapped[str] = mapped_column(Text)
+    # 记录是哪个 Agent 处理的（MainAgent / ReaderAgent / BuilderAgent / LibrarianAgent）
+    agent_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 附加信息：引用的论文 ID、工具调用结果等
+    meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    conversation: Mapped[Conversation] = relationship(back_populates="messages")

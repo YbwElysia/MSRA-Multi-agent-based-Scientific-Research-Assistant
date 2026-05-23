@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.api import agents, artifacts, digests, papers, settings, subscriptions, system, tracker
+from app.api import agents, artifacts, conversations, digests, librarian, papers, settings, subscriptions, system, tracker
 
 api_router = APIRouter()
 api_router.include_router(system.router, tags=["系统"])
@@ -11,3 +11,6 @@ api_router.include_router(subscriptions.router, prefix="/subscriptions", tags=["
 api_router.include_router(agents.router, prefix="/agents", tags=["智能体任务"])
 api_router.include_router(digests.router, prefix="/digests", tags=["日报周报"])
 api_router.include_router(artifacts.router, prefix="/artifacts", tags=["生成成果"])
+# ybw [2026-05-23]: 新增对话管理和 LibrarianAgent 路由
+api_router.include_router(conversations.router, prefix="/conversations", tags=["对话管理"])
+api_router.include_router(librarian.router, prefix="/librarian", tags=["资料管理"])

@@ -1,22 +1,27 @@
-"""LangGraph 多智能体编排 — 感知→分析→生成 闭环。"""
+"""
+LangGraph 多智能体编排
+ybw [2026-05-23]: 重构说明：
+  - 移除 tracker 节点（死代码，真实 TrackerAgent 在 tracker_service.py 工具链中）
+  - 替换 coordinator → main_node（真正的意图理解 + 路由）
+  - 保持 analyst / extractor / coder / presenter 节点（向后兼容 pipeline.py）
+  - 简化路由逻辑
+"""
 
 from langgraph.graph import END, StateGraph
 
 from app.agents.nodes import (
     analyst_node,
     coder_node,
-    coordinator_node,
     extractor_node,
+    main_node,
     presenter_node,
-    tracker_node,
 )
 from app.agents.state import ResearchState
 
 
-def _route_after_coordinator(state: ResearchState) -> str:
+def _route_after_main(state: ResearchState) -> str:
+    """ybw [2026-05-23]: main_node 执行后根据 goals 决定下一步。"""
     goals = state.get("goals") or []
-    if "track" in goals and state.get("arxiv_papers"):
-        return "tracker"
     if "understand" in goals:
         return "analyst"
     if "implement" in goals:
@@ -25,7 +30,8 @@ def _route_after_coordinator(state: ResearchState) -> str:
         return "coder"
     if "present" in goals:
         return "presenter"
-    return "analyst"
+    # 无专家任务，main_node 自身已给出回答
+    return END
 
 
 def _next_after_analyst(state: ResearchState) -> str:
@@ -57,22 +63,21 @@ def _next_after_coder(state: ResearchState) -> str:
 
 def build_research_graph():
     g = StateGraph(ResearchState)
-    g.add_node("coordinator", coordinator_node)
-    g.add_node("tracker", tracker_node)
+    # ybw [2026-05-23]: 入口改为 main_node，替代原 coordinator
+    g.add_node("main", main_node)
     g.add_node("analyst", analyst_node)
     g.add_node("extractor", extractor_node)
     g.add_node("coder", coder_node)
     g.add_node("presenter", presenter_node)
 
-    g.set_entry_point("coordinator")
-    g.add_conditional_edges("coordinator", _route_after_coordinator, {
-        "tracker": "tracker",
+    g.set_entry_point("main")
+    g.add_conditional_edges("main", _route_after_main, {
         "analyst": "analyst",
         "extractor": "extractor",
         "coder": "coder",
         "presenter": "presenter",
+        END: END,
     })
-    g.add_edge("tracker", "analyst")
     g.add_conditional_edges("analyst", _next_after_analyst, {
         "extractor": "extractor",
         "coder": "coder",

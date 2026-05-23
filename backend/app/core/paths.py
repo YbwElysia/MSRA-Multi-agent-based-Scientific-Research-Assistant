@@ -22,3 +22,8 @@ def get_data_dir() -> Path:
     (data / "exports").mkdir(exist_ok=True)
     (data / "rag_index").mkdir(exist_ok=True)
     return data
+
+
+# ybw [2026-05-23]: 便捷常量，供 LibrarianAgent 等直接导入
+UPLOADS_DIR: Path = get_data_dir() / "uploads"
+EXPORTS_DIR: Path = get_data_dir() / "exports"

@@ -1,4 +1,9 @@
-const { app, BrowserWindow, dialog } = require('electron')
+// ybw [2026-05-23]: 重构说明：
+//   1. 改为无边框窗口（frame: false），配合前端自定义 Marvis 风格标题栏
+//   2. 注册 IPC 处理程序：win-minimize / win-maximize / win-close
+//   3. 保持原有后端启动、端口检测、环境变量逻辑不变
+
+const { app, BrowserWindow, dialog, ipcMain } = require('electron')
 const path = require('path')
 const { spawn } = require('child_process')
 const fs = require('fs')
@@ -100,6 +105,25 @@ async function ensureBackend() {
   }
 }
 
+// ybw [2026-05-23]: 注册窗口控制 IPC，供前端自定义标题栏调用
+function registerWindowIpc() {
+  ipcMain.on('win-minimize', () => {
+    if (mainWindow) mainWindow.minimize()
+  })
+  ipcMain.on('win-maximize', () => {
+    if (!mainWindow) return
+    if (mainWindow.isMaximized()) mainWindow.unmaximize()
+    else mainWindow.maximize()
+  })
+  ipcMain.on('win-close', () => {
+    if (mainWindow) mainWindow.close()
+  })
+  // 前端可通过此 IPC 查询当前是否最大化状态
+  ipcMain.handle('win-is-maximized', () => {
+    return mainWindow ? mainWindow.isMaximized() : false
+  })
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -107,6 +131,10 @@ function createWindow() {
     minWidth: 960,
     minHeight: 640,
     title: '科研文献智能系统',
+    // ybw [2026-05-23]: 无边框窗口，配合前端 Marvis 风格自定义标题栏
+    frame: false,
+    // Windows 11 圆角
+    roundedCorners: true,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -132,14 +160,15 @@ app.whenReady().then(async () => {
   userDataDir = app.getPath('userData')
   process.chdir(userDataDir)
   ensureEnv()
+  registerWindowIpc() // ybw [2026-05-23]: 在创建窗口前注册 IPC
 
   try {
     await ensureBackend()
     createWindow()
   } catch (e) {
     dialog.showErrorBox(
-      '启动失败',
-      `无法启动后端服务。\n\n请安装 Conda 环境 dianzianli，或设置 DIANZI_PYTHON 指向 python.exe。\n\n${e.message}`
+      'Startup Failed',
+      `Cannot start backend service.\n\nPlease install Conda env "dianzianli", or set DIANZI_PYTHON to python.exe.\n\n${e.message}`
     )
     app.quit()
   }
