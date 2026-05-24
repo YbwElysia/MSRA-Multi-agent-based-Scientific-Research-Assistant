@@ -224,7 +224,7 @@ function runningGoals() {
   if (processingKey.value === 'all') return ['understand','implement','code','present']
   return processingKey.value ? [processingKey.value] : []
 }
-function isProcessRunning(item) { return runningGoals().includes(item.key) }
+function isProcessRunning(item) { return !hasArtifact(item) && runningGoals().includes(item.key) }
 function resolveGoals(item)    { return item.goals }
 function resolveAllGoals()     { return ['understand','implement','code','present'] }
 

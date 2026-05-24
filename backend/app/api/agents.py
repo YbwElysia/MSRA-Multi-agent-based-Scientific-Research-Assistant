@@ -17,6 +17,7 @@ PIPELINE_ARTIFACTS = {
     "code": "code",
     "present": "presentation",
 }
+GOAL_ORDER = ["understand", "implement", "code", "present"]
 PIPELINE_LOCKS: dict[int, asyncio.Lock] = {}
 
 
@@ -132,7 +133,8 @@ async def start_pipeline(
         raise HTTPException(404, "论文不存在")
 
     async with _paper_pipeline_lock(body.paper_id):
-        goals = body.goals or ["understand", "implement", "code", "present"]
+        requested_goals = body.goals or GOAL_ORDER
+        goals = [g for g in GOAL_ORDER if g in requested_goals]
         existing_task = await db.execute(
             select(AgentTask)
             .where(
@@ -151,6 +153,7 @@ async def start_pipeline(
             )
 
         required_types = {PIPELINE_ARTIFACTS[g] for g in goals if g in PIPELINE_ARTIFACTS}
+        existing_types: set[str] = set()
         if required_types:
             artifact_rows = await db.execute(
                 select(Artifact.artifact_type).where(
@@ -176,6 +179,14 @@ async def start_pipeline(
                     task_id=task.id if task else None,
                     data={"reused": True, "already_completed": True},
                 )
+
+        goals = [g for g in goals if PIPELINE_ARTIFACTS.get(g) not in existing_types]
+        if not goals:
+            return MessageResponse(
+                message="Requested artifacts already exist; skip duplicate pipeline run.",
+                task_id=None,
+                data={"reused": True, "already_completed": True},
+            )
 
         task = AgentTask(
             task_type="full_pipeline",
