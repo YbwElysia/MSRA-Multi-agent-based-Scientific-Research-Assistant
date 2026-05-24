@@ -142,7 +142,8 @@ function createWindow() {
     },
   })
 
-  mainWindow.loadURL(API_URL)
+  // mainWindow.loadURL(API_URL)
+  mainWindow.loadFile(path.join(__dirname, "..", "frontend", "dist", "index.html"))
 
   mainWindow.on('closed', () => {
     mainWindow = null
