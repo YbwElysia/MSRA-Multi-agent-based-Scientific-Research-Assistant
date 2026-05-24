@@ -194,7 +194,7 @@ async def run_qa_task(
                 artifact_type="qa",
                 title=f"问答: {question[:40]}",
                 content=answer,
-                meta={"chunks": hits},
+                meta={"question": question, "chunks": hits},
             )
         )
         task.status = TaskStatus.completed

@@ -80,7 +80,7 @@
       <div class="reader-right">
 
         <!-- RAG 问答区 -->
-        <div class="right-section">
+        <div class="right-section qa-section" :style="qaSectionStyle">
           <div class="section-title">
             <el-icon :size="13"><ChatDotRound /></el-icon> RAG 问答
           </div>
@@ -104,10 +104,30 @@
             {{ asking ? '思考中…' : '提问' }}
           </button>
 
-          <div v-if="answer" class="answer-block markdown-body" v-html="md(answer)" />
+          <div v-if="qaHistory.length || asking" class="qa-history">
+            <div v-for="item in qaHistory" :key="item.id" class="qa-turn">
+              <div class="qa-bubble question">{{ qaQuestion(item) }}</div>
+              <div class="qa-bubble answer markdown-body" v-html="md(item.content)" />
+            </div>
+            <div v-if="asking" class="qa-turn pending">
+              <div class="qa-bubble question">{{ question }}</div>
+              <div class="qa-bubble answer thinking">
+                <el-icon class="is-loading" :size="13"><Loading /></el-icon>
+                思考中...
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- 处理结果区 -->
+        <div
+          class="section-resizer"
+          title="拖动调整上下高度"
+          @pointerdown="startSectionResize"
+        >
+          <span class="section-resizer-grip" />
+        </div>
+
         <div class="right-section flex-1">
           <div class="section-title">
             <el-icon :size="13"><Document /></el-icon>
@@ -193,16 +213,23 @@ const runningTask = ref(null)
 const viewMode = ref('pdf')   // 'pdf' | 'text'
 const selectedText = ref('')  // 划线文字
 const rightPanelWidth = ref(Number(localStorage.getItem('readerRightWidth')) || 360)
+const qaSectionHeight = ref(Number(localStorage.getItem('readerQaHeight')) || 360)
 const isResizing = ref(false)
+const isSectionResizing = ref(false)
 let pollTimer = null
 let resizeStartX = 0
 let resizeStartWidth = 0
 let resizeRaf = 0
 let pendingWidth = rightPanelWidth.value
+let sectionStartY = 0
+let sectionStartHeight = 0
+let sectionResizeRaf = 0
+let pendingSectionHeight = qaSectionHeight.value
 
 const pdfSrc = computed(() => `${api.defaults.baseURL}/papers/${paperId.value}/source`)
 const md = (t) => marked.parse(t || '')
 const readerBodyStyle = computed(() => ({ '--reader-right-width': `${rightPanelWidth.value}px` }))
+const qaSectionStyle = computed(() => ({ '--qa-section-height': `${qaSectionHeight.value}px` }))
 
 const processCards = [
   { key: 'understand', title: '全文理解', desc: '提炼研究问题、方法路线与核心贡献', action: '开始理解', artifactTypes: ['understanding'], goals: ['understand'] },
@@ -216,6 +243,9 @@ const selectedArtifact   = computed(() => latestArtifactFor(selectedProcess.valu
 const isSelectedProcessing = computed(() => isProcessRunning(selectedProcess.value))
 const isPipelineRunning  = computed(() => Boolean(runningTask.value) || running.value)
 const renderedSelectedMarkdown = computed(() => md(withHeadingAnchors(selectedArtifact.value?.content || '')))
+const qaHistory = computed(() => artifacts.value
+  .filter(a => a.artifact_type === 'qa')
+  .sort((a, b) => new Date(a.created_at || 0) - new Date(b.created_at || 0)))
 
 // ybw [2026-05-23]: 划线文字处理 — mouseup 时读取 window.getSelection()，自动填入问题
 function onTextSelect() {
@@ -242,6 +272,9 @@ function runningGoals() {
 function isProcessRunning(item) { return !hasArtifact(item) && runningGoals().includes(item.key) }
 function resolveGoals(item)    { return item.goals }
 function resolveAllGoals()     { return ['understand','implement','code','present'] }
+function qaQuestion(item) {
+  return item.meta?.question || (item.title || '').replace(/^问答:\s*/, '').replace(/^闂瓟:\s*/, '')
+}
 
 function startResize(e) {
   e.preventDefault()
@@ -276,6 +309,41 @@ function stopResize() {
   window.removeEventListener('pointermove', onResizeMove)
   window.removeEventListener('pointerup', stopResize)
   window.removeEventListener('pointercancel', stopResize)
+}
+
+function startSectionResize(e) {
+  e.preventDefault()
+  e.currentTarget.setPointerCapture?.(e.pointerId)
+  sectionStartY = e.clientY
+  sectionStartHeight = qaSectionHeight.value
+  pendingSectionHeight = sectionStartHeight
+  isSectionResizing.value = true
+  document.body.classList.add('section-resizing')
+  window.addEventListener('pointermove', onSectionResizeMove, { passive: false })
+  window.addEventListener('pointerup', stopSectionResize, { once: true })
+  window.addEventListener('pointercancel', stopSectionResize, { once: true })
+}
+function onSectionResizeMove(e) {
+  e.preventDefault()
+  pendingSectionHeight = Math.max(160, sectionStartHeight + e.clientY - sectionStartY)
+  if (sectionResizeRaf) return
+  sectionResizeRaf = window.requestAnimationFrame(() => {
+    qaSectionHeight.value = pendingSectionHeight
+    sectionResizeRaf = 0
+  })
+}
+function stopSectionResize() {
+  if (sectionResizeRaf) {
+    window.cancelAnimationFrame(sectionResizeRaf)
+    sectionResizeRaf = 0
+  }
+  qaSectionHeight.value = pendingSectionHeight
+  isSectionResizing.value = false
+  document.body.classList.remove('section-resizing')
+  localStorage.setItem('readerQaHeight', String(qaSectionHeight.value))
+  window.removeEventListener('pointermove', onSectionResizeMove)
+  window.removeEventListener('pointerup', stopSectionResize)
+  window.removeEventListener('pointercancel', stopSectionResize)
 }
 
 function extractMarkdownHeadings(content) {
@@ -366,12 +434,15 @@ async function run(goals, key = '') {
 
 async function ask() {
   if (!question.value.trim()) return
+  const asked = question.value.trim()
   asking.value = true
   try {
-    const { data } = await api.post('/agents/qa', { paper_id: paperId.value, question: question.value })
+    const { data } = await api.post('/agents/qa', { paper_id: paperId.value, question: asked })
     const t = await api.get(`/agents/tasks/${data.task_id}`)
     answer.value = t.data.result?.answer || '处理中…'
-    load()
+    question.value = ''
+    selectedText.value = ''
+    await load()
   } finally { asking.value = false }
 }
 
@@ -383,6 +454,7 @@ onMounted(load)
 onUnmounted(() => {
   stopPolling()
   stopResize()
+  stopSectionResize()
 })
 </script>
 
@@ -547,6 +619,58 @@ onUnmounted(() => {
   gap: 0;
 }
 
+.qa-section {
+  height: var(--qa-section-height, 360px);
+  min-height: 160px;
+  overflow-y: auto;
+}
+.section-resizer {
+  position: relative;
+  height: 6px;
+  flex-shrink: 0;
+  cursor: row-resize;
+  background: var(--bg);
+  z-index: 5;
+  touch-action: none;
+}
+.section-resizer::before {
+  content: "";
+  position: absolute;
+  inset: -7px 0;
+}
+.section-resizer::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 2px;
+  height: 1px;
+  background: var(--border);
+  transition: background 0.12s, box-shadow 0.12s;
+}
+.section-resizer-grip {
+  position: absolute;
+  left: 50%;
+  top: 1px;
+  width: 42px;
+  height: 4px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: transparent;
+  transition: background 0.12s;
+}
+.section-resizer:hover::after,
+.section-resizer:hover .section-resizer-grip {
+  background: rgba(37, 99, 235, 0.22);
+}
+:global(.section-resizing) {
+  cursor: row-resize;
+  user-select: none;
+}
+:global(.section-resizing *) {
+  cursor: row-resize !important;
+}
+
 .right-section {
   border-bottom: 1px solid var(--border-light);
   padding: 14px 16px;
@@ -618,14 +742,44 @@ onUnmounted(() => {
 .qa-send-btn:hover:not(:disabled) { background: #333; }
 .qa-send-btn:disabled { background: #ccc; cursor: not-allowed; }
 
-.answer-block {
+.qa-history {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 260px;
   margin-top: 12px;
-  padding: 12px;
-  background: var(--bg-secondary);
+  padding-right: 3px;
+  overflow-y: auto;
+}
+.qa-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.qa-bubble {
+  max-width: 92%;
+  padding: 9px 11px;
   border-radius: 10px;
-  border: 1px solid var(--border-light);
   font-size: 13px;
-  line-height: 1.65;
+  line-height: 1.6;
+}
+.qa-bubble.question {
+  align-self: flex-end;
+  background: #eef6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e3a8a;
+}
+.qa-bubble.answer {
+  align-self: flex-start;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-light);
+  color: var(--text);
+}
+.qa-bubble.thinking {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
 }
 
 /* 处理结果胶囊 */
