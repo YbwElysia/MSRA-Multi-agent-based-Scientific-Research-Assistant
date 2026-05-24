@@ -37,7 +37,7 @@
     </div>
 
     <!-- ── 分栏主体 ── -->
-    <div class="reader-body">
+    <div class="reader-body" :class="{ resizing: isResizing }" :style="readerBodyStyle">
       <!-- ── 左侧：PDF / 文本 ── -->
       <div class="reader-left">
         <!-- PDF 视图 -->
@@ -69,6 +69,14 @@
       </div>
 
       <!-- ── 右侧：RAG 问答 + 处理结果 ── -->
+      <div
+        class="reader-resizer"
+        title="拖动调整右侧宽度"
+        @pointerdown="startResize"
+      >
+        <span class="resizer-grip" />
+      </div>
+
       <div class="reader-right">
 
         <!-- RAG 问答区 -->
@@ -184,10 +192,17 @@ const selectedProcessKey = ref('understand')
 const runningTask = ref(null)
 const viewMode = ref('pdf')   // 'pdf' | 'text'
 const selectedText = ref('')  // 划线文字
+const rightPanelWidth = ref(Number(localStorage.getItem('readerRightWidth')) || 360)
+const isResizing = ref(false)
 let pollTimer = null
+let resizeStartX = 0
+let resizeStartWidth = 0
+let resizeRaf = 0
+let pendingWidth = rightPanelWidth.value
 
 const pdfSrc = computed(() => `${api.defaults.baseURL}/papers/${paperId.value}/source`)
 const md = (t) => marked.parse(t || '')
+const readerBodyStyle = computed(() => ({ '--reader-right-width': `${rightPanelWidth.value}px` }))
 
 const processCards = [
   { key: 'understand', title: '全文理解', desc: '提炼研究问题、方法路线与核心贡献', action: '开始理解', artifactTypes: ['understanding'], goals: ['understand'] },
@@ -227,6 +242,41 @@ function runningGoals() {
 function isProcessRunning(item) { return !hasArtifact(item) && runningGoals().includes(item.key) }
 function resolveGoals(item)    { return item.goals }
 function resolveAllGoals()     { return ['understand','implement','code','present'] }
+
+function startResize(e) {
+  e.preventDefault()
+  e.currentTarget.setPointerCapture?.(e.pointerId)
+  resizeStartX = e.clientX
+  resizeStartWidth = rightPanelWidth.value
+  pendingWidth = resizeStartWidth
+  isResizing.value = true
+  document.body.classList.add('reader-resizing')
+  window.addEventListener('pointermove', onResizeMove, { passive: false })
+  window.addEventListener('pointerup', stopResize, { once: true })
+  window.addEventListener('pointercancel', stopResize, { once: true })
+}
+function onResizeMove(e) {
+  e.preventDefault()
+  pendingWidth = Math.max(180, resizeStartWidth + resizeStartX - e.clientX)
+  if (resizeRaf) return
+  resizeRaf = window.requestAnimationFrame(() => {
+    rightPanelWidth.value = pendingWidth
+    resizeRaf = 0
+  })
+}
+function stopResize() {
+  if (resizeRaf) {
+    window.cancelAnimationFrame(resizeRaf)
+    resizeRaf = 0
+  }
+  rightPanelWidth.value = pendingWidth
+  isResizing.value = false
+  document.body.classList.remove('reader-resizing')
+  localStorage.setItem('readerRightWidth', String(rightPanelWidth.value))
+  window.removeEventListener('pointermove', onResizeMove)
+  window.removeEventListener('pointerup', stopResize)
+  window.removeEventListener('pointercancel', stopResize)
+}
 
 function extractMarkdownHeadings(content) {
   const headings = []; let inCode = false
@@ -330,7 +380,10 @@ function dlPpt() {
 }
 
 onMounted(load)
-onUnmounted(stopPolling)
+onUnmounted(() => {
+  stopPolling()
+  stopResize()
+})
 </script>
 
 <style scoped>
@@ -392,7 +445,7 @@ onUnmounted(stopPolling)
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 1fr 360px;
+  grid-template-columns: minmax(0, 1fr) 6px var(--reader-right-width, 360px);
   overflow: hidden;
 }
 
@@ -433,6 +486,60 @@ onUnmounted(stopPolling)
 }
 
 /* ── 右侧：问答 + 结果 ── */
+.reader-resizer {
+  position: relative;
+  width: 6px;
+  cursor: col-resize;
+  background: var(--bg);
+  z-index: 5;
+  touch-action: none;
+}
+.reader-resizer::before {
+  content: "";
+  position: absolute;
+  inset: 0 -7px;
+}
+.reader-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--border);
+  transition: background 0.12s, box-shadow 0.12s;
+}
+.resizer-grip {
+  position: absolute;
+  top: 50%;
+  left: 1px;
+  width: 4px;
+  height: 42px;
+  transform: translateY(-50%);
+  border-radius: 999px;
+  background: transparent;
+  transition: background 0.12s;
+}
+.reader-resizer:hover::after,
+.reader-body.resizing .reader-resizer::after {
+  background: #2563eb;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.18);
+}
+.reader-resizer:hover .resizer-grip,
+.reader-body.resizing .resizer-grip {
+  background: rgba(37, 99, 235, 0.16);
+}
+.reader-body.resizing .pdf-frame {
+  pointer-events: none;
+}
+:global(.reader-resizing) {
+  cursor: col-resize;
+  user-select: none;
+}
+:global(.reader-resizing *) {
+  cursor: col-resize !important;
+}
+
 .reader-right {
   display: flex;
   flex-direction: column;
