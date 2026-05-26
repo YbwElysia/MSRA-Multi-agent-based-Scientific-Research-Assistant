@@ -1,5 +1,6 @@
 import shutil
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -46,10 +47,11 @@ async def get_paper_source(paper_id: int, db: AsyncSession = Depends(get_db)):
     if path.suffix.lower() != ".pdf":
         raise HTTPException(400, "仅支持查看 PDF 源文件")
 
+    encoded_name = quote(path.name)
     return FileResponse(
         path,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{path.name}"'},
+        headers={"Content-Disposition": f"inline; filename*=UTF-8''{encoded_name}"},
     )
 
 
