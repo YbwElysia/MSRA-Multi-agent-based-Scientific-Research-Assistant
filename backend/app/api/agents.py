@@ -8,6 +8,7 @@ from app.core.database import async_session, get_db
 from app.models.entities import AgentTask, Artifact, Paper, TaskStatus
 from app.schemas.common import AgentTaskOut, MessageResponse, PipelineRequest, QARequest
 from app.services.pipeline import get_task_with_traces, run_full_pipeline, run_qa_task
+from app.services.task_cancellation import register_pipeline_task, unregister_pipeline_task
 
 router = APIRouter()
 
@@ -35,8 +36,17 @@ async def _run_pipeline_background(task_id: int, goals: list[str]) -> None:
         if not task or not task.paper_id:
             return
         paper = await db.get(Paper, task.paper_id)
-        if paper:
-            await run_full_pipeline(db, task, paper, goals)
+        current_task = asyncio.current_task()
+        if paper and current_task:
+            register_pipeline_task(paper.id, current_task)
+        try:
+            if paper:
+                await run_full_pipeline(db, task, paper, goals)
+        except asyncio.CancelledError:
+            await db.rollback()
+        finally:
+            if paper and current_task:
+                unregister_pipeline_task(paper.id, current_task)
 
 
 @router.get("/tasks/{task_id}", response_model=AgentTaskOut)

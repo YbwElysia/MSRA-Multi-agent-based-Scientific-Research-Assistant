@@ -13,6 +13,7 @@ from app.models.entities import AgentTask, AgentTrace, Artifact, Paper, PaperSou
 from app.schemas.common import MessageResponse, PaperCategoryUpdate, PaperDetail, PaperOut
 from app.services.arxiv_service import fetch_arxiv_papers
 from app.services.background import parse_paper_pdf_task
+from app.services.task_cancellation import cancel_pipeline_for_paper
 
 router = APIRouter()
 
@@ -130,6 +131,8 @@ async def delete_paper(paper_id: int, db: AsyncSession = Depends(get_db)):
     paper = await db.get(Paper, paper_id)
     if not paper:
         raise HTTPException(404, "论文不存在")
+
+    cancel_pipeline_for_paper(paper_id)
 
     file_path = Path(paper.file_path) if paper.file_path else None
     task_ids = (

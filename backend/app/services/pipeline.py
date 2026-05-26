@@ -1,5 +1,7 @@
 """Research task pipelines and persistence."""
 
+import asyncio
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -18,7 +20,20 @@ ARTIFACT_STATE_KEYS = {
 }
 
 
+async def _paper_exists(db: AsyncSession, paper_id: int) -> bool:
+    result = await db.execute(select(Paper.id).where(Paper.id == paper_id))
+    return result.scalar_one_or_none() is not None
+
+
+async def _task_exists(db: AsyncSession, task_id: int) -> bool:
+    result = await db.execute(select(AgentTask.id).where(AgentTask.id == task_id))
+    return result.scalar_one_or_none() is not None
+
+
 async def _persist_traces(db: AsyncSession, task_id: int, traces: list[dict]) -> None:
+    if not await _task_exists(db, task_id):
+        return
+
     logger = TraceLogger(db, task_id)
     for t in traces:
         await logger.log(
@@ -38,6 +53,9 @@ async def _upsert_artifact(
     content: str,
     meta: dict | None = None,
 ) -> None:
+    if not await _paper_exists(db, paper_id):
+        return
+
     result = await db.execute(
         select(Artifact).where(
             Artifact.paper_id == paper_id,
@@ -98,6 +116,10 @@ async def run_full_pipeline(
         }
         final = await run_pipeline(state)
 
+        if not await _paper_exists(db, paper.id) or not await _task_exists(db, task.id):
+            await db.rollback()
+            return {}
+
         await _persist_traces(db, task.id, final.get("traces") or [])
 
         if final.get("understanding"):
@@ -149,10 +171,16 @@ async def run_full_pipeline(
         }
         await db.commit()
         return task.result
+    except asyncio.CancelledError:
+        await db.rollback()
+        raise
     except Exception as e:
-        task.status = TaskStatus.failed
-        task.error_message = str(e)
-        await db.commit()
+        if await _task_exists(db, task.id):
+            task.status = TaskStatus.failed
+            task.error_message = str(e)
+            await db.commit()
+        else:
+            await db.rollback()
         raise
 
 
@@ -181,6 +209,10 @@ async def run_qa_task(
         )
 
         answer, hits = await rag.answer_with_rag(paper.id, question, paper.title)
+        if not await _paper_exists(db, paper.id) or not await _task_exists(db, task.id):
+            await db.rollback()
+            return {}
+
         await logger.log(
             "AnalystAgent",
             "rag_answer",
@@ -201,10 +233,16 @@ async def run_qa_task(
         task.result = {"answer": answer, "sources": hits}
         await db.commit()
         return task.result
+    except asyncio.CancelledError:
+        await db.rollback()
+        raise
     except Exception as e:
-        task.status = TaskStatus.failed
-        task.error_message = str(e)
-        await db.commit()
+        if await _task_exists(db, task.id):
+            task.status = TaskStatus.failed
+            task.error_message = str(e)
+            await db.commit()
+        else:
+            await db.rollback()
         raise
 
 
