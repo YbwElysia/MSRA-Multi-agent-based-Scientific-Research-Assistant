@@ -17,6 +17,44 @@ ybw [2026-05-23]: 重构说明：
 
 from app.agents import builder_agent, main_agent, reader_agent
 from app.agents.state import ResearchState
+from app.agents.tool_planner import execute_tool_actions, observations_to_markdown, plan_tool_actions
+
+
+async def _plan_and_execute_tools(
+    goal: str,
+    agent_name: str,
+    state: ResearchState,
+    context_text: str,
+) -> tuple[str, list[dict]]:
+    plan = await plan_tool_actions(
+        goal=goal,
+        user_query=state.get("user_query") or goal,
+        context_preview=context_text,
+    )
+    observations = execute_tool_actions(
+        plan.get("actions") or [],
+        paper_text=state.get("paper_text") or "",
+        implementation_notes=state.get("implementation_notes") or "",
+    )
+    traces = [
+        {
+            "agent": agent_name,
+            "action": "plan_tools",
+            "thought": plan.get("thought"),
+            "tool_calls": {"actions": plan.get("actions") or []},
+            "output": f"Planned {len(plan.get('actions') or [])} tool action(s).",
+        }
+    ]
+    for obs in observations:
+        traces.append(
+            {
+                "agent": agent_name,
+                "action": f"call_tool:{obs.get('tool', 'unknown')}",
+                "tool_calls": obs,
+                "output": str(obs)[:500],
+            }
+        )
+    return observations_to_markdown(observations), traces
 
 
 # ybw [2026-05-23]: 新增 main_node，替代原 coordinator_node
@@ -67,9 +105,11 @@ async def analyst_node(state: ResearchState) -> dict:
     paper_text = state.get("paper_text") or ""
     query = state.get("user_query") or "请全面深度分析这篇论文"
 
-    result = await reader_agent.understand(paper_text, query)
+    tool_context, tool_traces = await _plan_and_execute_tools("understand", "ReaderAgent", state, paper_text)
+    result = await reader_agent.understand(paper_text, query, tool_context=tool_context)
 
     traces = list(state.get("traces") or [])
+    traces.extend(tool_traces)
     traces.append({
         "agent": "ReaderAgent",
         "action": "understand",
@@ -86,9 +126,11 @@ async def extractor_node(state: ResearchState) -> dict:
     paper_text = state.get("paper_text") or ""
     understanding = state.get("understanding") or ""
 
-    result = await reader_agent.extract_implementation(paper_text, understanding)
+    tool_context, tool_traces = await _plan_and_execute_tools("implement", "ReaderAgent", state, paper_text)
+    result = await reader_agent.extract_implementation(paper_text, understanding, tool_context=tool_context)
 
     traces = list(state.get("traces") or [])
+    traces.extend(tool_traces)
     traces.append({
         "agent": "ReaderAgent",
         "action": "extract_implementation",
@@ -103,9 +145,11 @@ async def coder_node(state: ResearchState) -> dict:
     """
     impl_notes = state.get("implementation_notes") or ""
 
-    result = await builder_agent.generate_code(impl_notes)
+    tool_context, tool_traces = await _plan_and_execute_tools("code", "BuilderAgent", state, impl_notes)
+    result = await builder_agent.generate_code(impl_notes, tool_context=tool_context)
 
     traces = list(state.get("traces") or [])
+    traces.extend(tool_traces)
     traces.append({
         "agent": "BuilderAgent",
         "action": "generate_code",

@@ -48,21 +48,22 @@ _RAG_PROMPT = """你是基于论文内容的问答专家（ReaderAgent · 问答
 回答要准确、简洁、有学术价值。"""
 
 
-async def understand(paper_text: str, query: str = "请全面深度分析这篇论文") -> str:
+async def understand(paper_text: str, query: str = "请全面深度分析这篇论文", tool_context: str = "") -> str:
     """
     ybw [2026-05-23]: 深度理解论文，替代原 AnalystAgent。
     返回结构化 Markdown 分析报告。
     """
     llm = get_chat_llm()
     truncated = paper_text[:28000]
+    evidence = f"\n\nTool observations:\n{tool_context}" if tool_context else ""
     resp = await llm.ainvoke([
         SystemMessage(content=_UNDERSTAND_PROMPT),
-        HumanMessage(content=f"用户问题：{query}\n\n论文内容：\n{truncated}"),
+        HumanMessage(content=f"用户问题：{query}\n\n论文内容：\n{truncated}{evidence}"),
     ])
     return resp.content or ""
 
 
-async def extract_implementation(paper_text: str, understanding: str = "") -> str:
+async def extract_implementation(paper_text: str, understanding: str = "", tool_context: str = "") -> str:
     """
     ybw [2026-05-23]: 提取论文实现要点，替代原 ImplementationExtractorAgent。
     understanding 为可选的前置理解摘要（由 understand() 生成）。
@@ -70,9 +71,10 @@ async def extract_implementation(paper_text: str, understanding: str = "") -> st
     llm = get_chat_llm()
     truncated = paper_text[:28000]
     context = f"论文理解摘要：\n{understanding[:4000]}\n\n" if understanding else ""
+    evidence = f"\n\nTool observations:\n{tool_context}" if tool_context else ""
     resp = await llm.ainvoke([
         SystemMessage(content=_EXTRACT_PROMPT),
-        HumanMessage(content=f"{context}论文全文：\n{truncated}"),
+        HumanMessage(content=f"{context}论文全文：\n{truncated}{evidence}"),
     ])
     return resp.content or ""
 
