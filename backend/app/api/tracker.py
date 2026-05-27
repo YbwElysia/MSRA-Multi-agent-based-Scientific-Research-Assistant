@@ -1,12 +1,11 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import async_session
-from app.core.database import get_db
-from app.models.entities import AgentTask, TaskStatus
+from app.core.database import async_session, get_db
+from app.models.entities import AgentTask
 from app.schemas.common import MessageResponse
-from app.services.tracker_service import list_tracked_feed, run_tracker_workflow
+from app.services.tracker_service import get_or_create_tracker_run, list_tracked_feed, run_tracker_workflow
 
 router = APIRouter()
 
@@ -38,6 +37,15 @@ class TrackedPaperOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+def _run_response_data(tracker_run, task: AgentTask, reused: bool) -> dict:
+    return {
+        "reused": reused,
+        "status": task.status.value,
+        "tracker_run_id": tracker_run.id,
+        "digest_id": tracker_run.digest_id,
+    }
+
+
 async def _run_bg(task_id: int, payload: dict) -> None:
     async with async_session() as db:
         task = await db.get(AgentTask, task_id)
@@ -53,36 +61,35 @@ async def get_feed(subscription_id: int | None = None, db: AsyncSession = Depend
 @router.post("/run", response_model=MessageResponse)
 async def run_tracker(
     body: TrackerRunRequest,
-    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
     if not body.subscription_id and not body.keywords:
         raise HTTPException(400, "需要 subscription_id 或 keywords")
 
-    task = AgentTask(
-        task_type=f"tracker_{body.mode}",
-        status=TaskStatus.pending,
-        input_payload=body.model_dump(),
-    )
-    db.add(task)
-    await db.commit()
-    await db.refresh(task)
-
+    tracker_run, task, reused = await get_or_create_tracker_run(db, **body.model_dump())
     payload = {
-        "mode": body.mode,
-        "subscription_id": body.subscription_id,
-        "keywords": body.keywords,
-        "arxiv_category": body.arxiv_category,
-        "max_results": body.max_results,
-        "generate_briefs": body.generate_briefs,
-        "use_library_recommend": body.use_library_recommend,
+        **(task.input_payload or body.model_dump()),
+        "tracker_run_id": tracker_run.id,
+        "topic_key": tracker_run.topic_key,
+        "run_date": tracker_run.run_date,
     }
+
+    if reused:
+        return MessageResponse(
+            message=f"TrackerAgent 今日已有任务（模式: {body.mode}），已复用现有任务",
+            task_id=task.id,
+            data=_run_response_data(tracker_run, task, True),
+        )
 
     try:
         await run_tracker_workflow(db, task, **payload)
-        msg = f"TrackerAgent 已完成（模式: {body.mode}），可在任务轨迹查看工具调用"
-    except Exception:
-        background_tasks.add_task(_run_bg, task.id, payload)
-        msg = f"TrackerAgent 已启动（模式: {body.mode}）"
+    except Exception as e:
+        raise HTTPException(500, str(e)) from e
 
-    return MessageResponse(message=msg, task_id=task.id)
+    await db.refresh(tracker_run)
+    await db.refresh(task)
+    return MessageResponse(
+        message=f"TrackerAgent 已完成（模式: {body.mode}），可在任务轨迹查看工具调用",
+        task_id=task.id,
+        data=_run_response_data(tracker_run, task, False),
+    )

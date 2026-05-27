@@ -1,11 +1,11 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.tracker import _run_bg
 from app.core.database import get_db
-from app.models.entities import AgentTask, Subscription, TaskStatus
+from app.models.entities import Subscription
 from app.schemas.common import MessageResponse, SubscriptionCreate, SubscriptionOut
+from app.services.tracker_service import get_or_create_tracker_run, run_tracker_workflow
 
 router = APIRouter()
 
@@ -32,22 +32,14 @@ async def create_subscription(body: SubscriptionCreate, db: AsyncSession = Depen
 @router.post("/{sub_id}/run-digest", response_model=MessageResponse)
 async def run_digest(
     sub_id: int,
-    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     mode: str = "daily",
 ):
     sub = await db.get(Subscription, sub_id)
     if not sub:
         raise HTTPException(404, "订阅不存在")
-    task = AgentTask(
-        task_type=f"tracker_{mode}",
-        status=TaskStatus.pending,
-        input_payload={"subscription_id": sub_id, "mode": mode},
-    )
-    db.add(task)
-    await db.commit()
-    await db.refresh(task)
-    payload = {
+
+    run_kwargs = {
         "mode": mode,
         "subscription_id": sub_id,
         "keywords": sub.keywords,
@@ -56,7 +48,25 @@ async def run_digest(
         "generate_briefs": True,
         "use_library_recommend": True,
     }
-    from app.services.tracker_service import run_tracker_workflow
+    tracker_run, task, reused = await get_or_create_tracker_run(db, **run_kwargs)
+    payload = {
+        **(task.input_payload or run_kwargs),
+        "tracker_run_id": tracker_run.id,
+        "topic_key": tracker_run.topic_key,
+        "run_date": tracker_run.run_date,
+    }
+
+    if reused:
+        return MessageResponse(
+            message=f"TrackerAgent 今日已有任务（模式: {mode}），已复用现有任务",
+            task_id=task.id,
+            data={
+                "reused": True,
+                "status": task.status.value,
+                "tracker_run_id": tracker_run.id,
+                "digest_id": tracker_run.digest_id,
+            },
+        )
 
     try:
         await run_tracker_workflow(db, task, **payload)
@@ -64,17 +74,18 @@ async def run_digest(
         await db.refresh(task)
         err = task.error_message or str(e)
         if "no such column" in err.lower() or "no such table" in err.lower():
-            err = (
-                f"{err} — 请完全退出应用后重新启动 start_app.bat（将自动升级数据库）"
-            )
-        if task.status == TaskStatus.failed:
-            raise HTTPException(500, err) from e
-        background_tasks.add_task(_run_bg, task.id, payload)
-        return MessageResponse(
-            message=f"TrackerAgent 后台执行中（模式: {mode}），请稍后在右侧或任务轨迹查看",
-            task_id=task.id,
-        )
+            err = f"{err} - 请完全退出应用后重新启动 start_app.bat（将自动升级数据库）"
+        raise HTTPException(500, err) from e
+
+    await db.refresh(tracker_run)
+    await db.refresh(task)
     return MessageResponse(
         message=f"TrackerAgent 已完成（模式: {mode}）",
         task_id=task.id,
+        data={
+            "reused": False,
+            "status": task.status.value,
+            "tracker_run_id": tracker_run.id,
+            "digest_id": tracker_run.digest_id,
+        },
     )

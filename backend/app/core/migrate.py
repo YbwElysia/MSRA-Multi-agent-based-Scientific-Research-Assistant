@@ -35,6 +35,9 @@ def run_sqlite_migrations(conn: Connection) -> None:
     _add_column_if_missing(conn, "subscriptions", "seen_arxiv_ids", "seen_arxiv_ids JSON")
     _add_column_if_missing(conn, "digests", "meta", "meta JSON")
     _add_column_if_missing(conn, "digests", "subscription_id", "subscription_id INTEGER")
+    _add_column_if_missing(conn, "digests", "task_id", "task_id INTEGER")
+    _add_column_if_missing(conn, "digests", "topic_key", "topic_key VARCHAR(256)")
+    _add_column_if_missing(conn, "digests", "run_date", "run_date DATE")
     _add_column_if_missing(conn, "papers", "category", "category VARCHAR(64) DEFAULT '未分类'")
     # ybw [2026-05-23]: 新增对话表字段（conversations / conversation_messages 由 create_all 创建）
     _add_column_if_missing(conn, "conversations", "paper_id", "paper_id INTEGER")
