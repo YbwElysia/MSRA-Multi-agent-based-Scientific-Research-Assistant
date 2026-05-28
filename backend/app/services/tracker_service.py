@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import date
+from datetime import date, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.trace_logger import TraceLogger
@@ -28,8 +28,19 @@ BRIEF_LIMIT_BY_MODE = {
 }
 
 
-def tracker_run_date() -> date:
-    return date.today()
+def current_tracker_period(mode: str, today: date | None = None) -> tuple[date, str]:
+    current = today or date.today()
+    normalized_mode = normalize_tracker_mode(mode)
+    if normalized_mode == "weekly":
+        iso_year, iso_week, iso_weekday = current.isocalendar()
+        period_start = current - timedelta(days=iso_weekday - 1)
+        return period_start, f"{iso_year}-W{iso_week:02d}"
+    return current, current.isoformat()
+
+
+def tracker_run_date(mode: str = "daily") -> date:
+    run_date, _ = current_tracker_period(mode)
+    return run_date
 
 
 def normalize_tracker_mode(mode: str) -> str:
@@ -68,11 +79,12 @@ async def get_or_create_tracker_run(
     keywords: str | None = None,
     arxiv_category: str | None = None,
     max_results: int = 20,
+    brief_limit: int | None = None,
     generate_briefs: bool = True,
     use_library_recommend: bool = True,
 ) -> tuple[TrackerRun, AgentTask, bool]:
     mode = normalize_tracker_mode(mode)
-    run_date = tracker_run_date()
+    run_date, period_key = current_tracker_period(mode)
     topic_key = make_tracker_topic_key(subscription_id, keywords, arxiv_category)
     payload = {
         "mode": mode,
@@ -80,21 +92,33 @@ async def get_or_create_tracker_run(
         "keywords": keywords,
         "arxiv_category": arxiv_category,
         "max_results": max_results,
+        "brief_limit": brief_limit,
         "generate_briefs": generate_briefs,
         "use_library_recommend": use_library_recommend,
         "topic_key": topic_key,
         "run_date": run_date.isoformat(),
+        "period_key": period_key,
     }
+    legacy_period_filter = TrackerRun.run_date == run_date
+    if mode == "weekly":
+        legacy_period_filter = TrackerRun.run_date.between(run_date, run_date + timedelta(days=6))
 
     existing = await db.execute(
-        select(TrackerRun).where(
+        select(TrackerRun)
+        .where(
             TrackerRun.topic_key == topic_key,
             TrackerRun.mode == mode,
-            TrackerRun.run_date == run_date,
+            or_(
+                TrackerRun.period_key == period_key,
+                (TrackerRun.period_key.is_(None) & legacy_period_filter),
+            ),
         )
+        .order_by(TrackerRun.created_at.desc())
+        .limit(1)
     )
     tracker_run = existing.scalar_one_or_none()
     if tracker_run:
+        tracker_run.period_key = tracker_run.period_key or period_key
         if tracker_run.status == TaskStatus.failed:
             task = AgentTask(
                 task_type=f"tracker_{mode}",
@@ -142,6 +166,7 @@ async def get_or_create_tracker_run(
         topic_key=topic_key,
         mode=mode,
         run_date=run_date,
+        period_key=period_key,
         status=TaskStatus.pending,
         task_id=task.id,
         subscription_id=subscription_id,
@@ -214,10 +239,12 @@ async def run_tracker_workflow(
     tracker_run_id: int | None = None,
     topic_key: str | None = None,
     run_date: str | date | None = None,
+    period_key: str | None = None,
     subscription_id: int | None = None,
     keywords: str | None = None,
     arxiv_category: str | None = None,
     max_results: int = 20,
+    brief_limit: int | None = None,
     generate_briefs: bool = True,
     use_library_recommend: bool = True,
 ) -> dict:
@@ -226,7 +253,11 @@ async def run_tracker_workflow(
     """
     mode = normalize_tracker_mode(mode)
     tracker_run = await db.get(TrackerRun, tracker_run_id) if tracker_run_id else None
+    run_period_key = period_key or (tracker_run.period_key if tracker_run else None)
+    if not run_period_key:
+        _, run_period_key = current_tracker_period(mode)
     if tracker_run:
+        tracker_run.period_key = tracker_run.period_key or run_period_key
         tracker_run.status = TaskStatus.running
     task.status = TaskStatus.running
     await db.commit()
@@ -252,12 +283,14 @@ async def run_tracker_workflow(
         tools_used = []
         # --- Tool 1: arxiv_daily_fetch ---
         papers, m1 = tool_arxiv_daily_fetch(kw, arxiv_category, max_results)
+        fetched_count = len(papers)
         await _log(logger, "call_tool:arxiv_daily_fetch", m1, f"拉取 arXiv 最新论文，关键词: {kw}")
 
         tools_used.append("arxiv_daily_fetch")
 
         # --- Tool 2: papers_dedupe ---
         papers, m2 = tool_papers_dedupe(papers, seen, lib_arxiv)
+        deduped_count = len(papers)
         await _log(logger, "call_tool:papers_dedupe", m2)
         tools_used.append("papers_dedupe")
 
@@ -270,6 +303,17 @@ async def run_tracker_workflow(
             task.status = TaskStatus.completed
             if tracker_run:
                 tracker_run.status = TaskStatus.completed
+            fetch_summary = {
+                "fetched_count": fetched_count,
+                "deduped_count": deduped_count,
+                "duplicate_count": max(fetched_count - deduped_count, 0),
+                "tracked_count": len(saved),
+                "message": (
+                    f"本次新增 {len(saved)} 篇论文"
+                    if saved
+                    else "本次没有新增论文，可能是 arXiv 暂无新结果或已被去重"
+                ),
+            }
             task.result = {
                 "mode": mode,
                 "papers": papers,
@@ -279,7 +323,10 @@ async def run_tracker_workflow(
                 "topic_key": topic_key or (tracker_run.topic_key if tracker_run else None),
                 "run_date": (run_date.isoformat() if isinstance(run_date, date) else run_date)
                 or (tracker_run.run_date.isoformat() if tracker_run else None),
+                "period_key": run_period_key,
                 "tracked_count": len(saved),
+                **fetch_summary,
+                "summary": fetch_summary,
                 "tools": tools_used,
             }
             await db.commit()
@@ -297,10 +344,10 @@ async def run_tracker_workflow(
         await _log(logger, "call_tool:papers_rank_cluster", m4)
 
         # --- Tool 5: paper_brief_generate ---
-        brief_limit = BRIEF_LIMIT_BY_MODE.get(mode, 0)
-        if generate_briefs and brief_limit > 0:
-            batch_size = min(brief_limit, len(papers))
-            for i, p in enumerate(papers[:brief_limit]):
+        effective_brief_limit = BRIEF_LIMIT_BY_MODE.get(mode, 0) if brief_limit is None else max(0, brief_limit)
+        if generate_briefs and effective_brief_limit > 0:
+            batch_size = min(effective_brief_limit, len(papers))
+            for i, p in enumerate(papers[:effective_brief_limit]):
                 brief, mb = await tool_paper_brief_generate(p)
                 p["brief_markdown"] = brief
                 if i == 0:
@@ -343,6 +390,7 @@ async def run_tracker_workflow(
                 task_id=task.id,
                 topic_key=topic_key or (tracker_run.topic_key if tracker_run else None),
                 run_date=run_date or (tracker_run.run_date if tracker_run else None),
+                period_key=run_period_key,
                 meta={
                     "topics": m4.get("topic_distribution"),
                     "tools_used": tools_used,
@@ -366,7 +414,10 @@ async def run_tracker_workflow(
             "topic_key": topic_key or (tracker_run.topic_key if tracker_run else None),
             "run_date": (run_date.isoformat() if isinstance(run_date, date) else run_date)
             or (tracker_run.run_date.isoformat() if tracker_run else None),
+            "period_key": run_period_key,
             "tracked_count": len(saved),
+            "fetched_count": fetched_count,
+            "deduped_count": len(papers),
             "tools": tools_used,
         }
         await db.commit()

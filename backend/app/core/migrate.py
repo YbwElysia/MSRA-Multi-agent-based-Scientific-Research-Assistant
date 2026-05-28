@@ -33,11 +33,18 @@ def run_sqlite_migrations(conn: Connection) -> None:
     # ybw [2026-05-23]: 每次启动时自动补全缺失字段，避免旧数据库报错
     Base.metadata.create_all(conn)
     _add_column_if_missing(conn, "subscriptions", "seen_arxiv_ids", "seen_arxiv_ids JSON")
+    _add_column_if_missing(conn, "subscriptions", "daily_fetch_limit", "daily_fetch_limit INTEGER DEFAULT 20")
+    _add_column_if_missing(conn, "subscriptions", "daily_brief_limit", "daily_brief_limit INTEGER DEFAULT 5")
+    _add_column_if_missing(conn, "subscriptions", "weekly_fetch_limit", "weekly_fetch_limit INTEGER DEFAULT 40")
+    _add_column_if_missing(conn, "subscriptions", "weekly_brief_limit", "weekly_brief_limit INTEGER DEFAULT 12")
     _add_column_if_missing(conn, "digests", "meta", "meta JSON")
     _add_column_if_missing(conn, "digests", "subscription_id", "subscription_id INTEGER")
     _add_column_if_missing(conn, "digests", "task_id", "task_id INTEGER")
     _add_column_if_missing(conn, "digests", "topic_key", "topic_key VARCHAR(256)")
     _add_column_if_missing(conn, "digests", "run_date", "run_date DATE")
+    _add_column_if_missing(conn, "digests", "period_key", "period_key VARCHAR(32)")
+    _add_column_if_missing(conn, "tracker_runs", "period_key", "period_key VARCHAR(32)")
+    _add_column_if_missing(conn, "tracker_automations", "next_run_at", "next_run_at DATETIME")
     _add_column_if_missing(conn, "papers", "category", "category VARCHAR(64) DEFAULT '未分类'")
     # ybw [2026-05-23]: 新增对话表字段（conversations / conversation_messages 由 create_all 创建）
     _add_column_if_missing(conn, "conversations", "paper_id", "paper_id INTEGER")

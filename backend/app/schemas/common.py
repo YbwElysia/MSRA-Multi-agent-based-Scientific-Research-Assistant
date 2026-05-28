@@ -1,7 +1,22 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+
+class SubscriptionTrackingConfig(BaseModel):
+    daily_fetch_limit: int = Field(default=20, ge=1, le=100)
+    daily_brief_limit: int = Field(default=5, ge=0, le=100)
+    weekly_fetch_limit: int = Field(default=40, ge=1, le=200)
+    weekly_brief_limit: int = Field(default=12, ge=0, le=200)
+
+    @model_validator(mode="after")
+    def brief_limits_must_fit_fetch_limits(self):
+        if self.daily_brief_limit > self.daily_fetch_limit:
+            raise ValueError("日报简报数量不能超过日报采集数量")
+        if self.weekly_brief_limit > self.weekly_fetch_limit:
+            raise ValueError("周报简报数量不能超过周报采集数量")
+        return self
 
 
 class AgentTraceOut(BaseModel):
@@ -53,10 +68,17 @@ class PaperCategoryUpdate(BaseModel):
     category: str = Field(default="未分类", max_length=64)
 
 
-class SubscriptionCreate(BaseModel):
+class SubscriptionCreate(SubscriptionTrackingConfig):
     name: str
     keywords: str = Field(..., description="逗号分隔关键词")
     arxiv_category: str | None = None
+
+
+class SubscriptionUpdate(SubscriptionTrackingConfig):
+    name: str
+    keywords: str = Field(..., description="逗号分隔关键词")
+    arxiv_category: str | None = None
+    is_active: bool = True
 
 
 class SubscriptionOut(BaseModel):
@@ -65,6 +87,10 @@ class SubscriptionOut(BaseModel):
     keywords: str
     arxiv_category: str | None
     is_active: bool
+    daily_fetch_limit: int = 20
+    daily_brief_limit: int = 5
+    weekly_fetch_limit: int = 40
+    weekly_brief_limit: int = 12
 
     model_config = {"from_attributes": True}
 

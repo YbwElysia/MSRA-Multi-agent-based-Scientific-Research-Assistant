@@ -41,6 +41,23 @@
           <el-form-item label="arXiv 分类（可选）">
             <el-input v-model="form.arxiv_category" placeholder="cs.AI" size="small" />
           </el-form-item>
+          <div class="tracking-settings">
+            <div class="settings-title">跟踪参数</div>
+            <div class="settings-grid">
+              <el-form-item label="日报采集">
+                <el-input-number v-model="form.daily_fetch_limit" :min="1" :max="100" size="small" />
+              </el-form-item>
+              <el-form-item label="日报简报">
+                <el-input-number v-model="form.daily_brief_limit" :min="0" :max="form.daily_fetch_limit" size="small" />
+              </el-form-item>
+              <el-form-item label="周报采集">
+                <el-input-number v-model="form.weekly_fetch_limit" :min="1" :max="200" size="small" />
+              </el-form-item>
+              <el-form-item label="周报简报">
+                <el-input-number v-model="form.weekly_brief_limit" :min="0" :max="form.weekly_fetch_limit" size="small" />
+              </el-form-item>
+            </div>
+          </div>
           <el-button size="small" type="primary" :disabled="!form.name || !form.keywords" @click="createSub">
             保存订阅
           </el-button>
@@ -50,23 +67,93 @@
       <div class="sub-directory">
         <div class="section-head">
           <h2>订阅列表</h2>
-          <p>选择一个订阅后，可以在日报、周报、趋势分析或仅采集中运行。</p>
+          <p>按名称、关键词或 arXiv 分类查询订阅，并管理跟踪参数。</p>
         </div>
-        <el-empty v-if="!subs.length" description="暂无订阅" />
-        <div v-else class="sub-list">
-          <button
-            v-for="s in subs"
-            :key="s.id"
-            class="sub-row"
-            :class="{ active: selectedSub === s.id }"
-            @click="selectedSub = s.id"
-          >
-            <span>
-              <strong>{{ s.name }}</strong>
-              <small>{{ s.keywords }}</small>
-            </span>
-            <em>{{ s.arxiv_category || 'all' }}</em>
-          </button>
+        <div class="sub-toolbar">
+          <el-input
+            v-model="subQuery"
+            placeholder="搜索名称、关键词、arXiv 分类"
+            clearable
+            size="small"
+            @keyup.enter="searchSubscriptions"
+            @clear="searchSubscriptions"
+          />
+          <el-button size="small" @click="searchSubscriptions">查询</el-button>
+        </div>
+        <el-table
+          :data="subPageItems"
+          size="small"
+          class="sub-table"
+          empty-text="暂无订阅"
+          @row-click="row => selectedSub = row.id"
+        >
+          <el-table-column prop="name" label="名称" min-width="130" />
+          <el-table-column prop="keywords" label="关键词" min-width="180" show-overflow-tooltip />
+          <el-table-column label="arXiv" width="90">
+            <template #default="{ row }">{{ row.arxiv_category || 'all' }}</template>
+          </el-table-column>
+          <el-table-column label="日报" width="95">
+            <template #default="{ row }">{{ subLimit(row, 'daily_fetch_limit') }}/{{ subLimit(row, 'daily_brief_limit') }}</template>
+          </el-table-column>
+          <el-table-column label="周报" width="95">
+            <template #default="{ row }">{{ subLimit(row, 'weekly_fetch_limit') }}/{{ subLimit(row, 'weekly_brief_limit') }}</template>
+          </el-table-column>
+          <el-table-column label="操作" width="130" fixed="right">
+            <template #default="{ row }">
+              <el-button size="small" link type="primary" @click.stop="openEditSub(row)">编辑</el-button>
+              <el-button size="small" link type="danger" @click.stop="deleteSub(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-pagination
+          v-model:current-page="subPage"
+          v-model:page-size="subPageSize"
+          small
+          layout="prev, pager, next, total"
+          :total="subTotal"
+          :page-sizes="[10, 20, 50]"
+          @current-change="loadSubscriptionsPage"
+          @size-change="handleSubPageSizeChange"
+        />
+      </div>
+
+      <div class="automation-panel">
+        <div class="section-head">
+          <h2>自动化计划</h2>
+          <p>最多选择 5 个订阅，到点自动生成日报或周报。调度器会按下一次执行时间休眠，最长每 2 小时检查一次。</p>
+        </div>
+        <div class="automation-grid">
+          <div v-for="item in automations" :key="item.mode" class="automation-card">
+            <div class="automation-card-head">
+              <div>
+                <strong>{{ modeLabel(item.mode) }}</strong>
+                <small>{{ item.next_run_at ? `下次：${formatTime(item.next_run_at)}` : '未启用' }}</small>
+              </div>
+              <el-switch v-model="item.is_enabled" size="small" />
+            </div>
+            <div class="automation-selected">
+              <span>{{ automationSelectionText(item) }}</span>
+              <el-button size="small" @click="openAutomationPicker(item)">选择订阅</el-button>
+            </div>
+            <div class="automation-controls">
+              <el-time-picker
+                v-model="item.run_time"
+                format="HH:mm"
+                value-format="HH:mm"
+                size="small"
+                placeholder="执行时间"
+              />
+              <el-select v-if="item.mode === 'weekly'" v-model="item.weekday" size="small" placeholder="周几">
+                <el-option v-for="d in weekdays" :key="d.value" :label="d.label" :value="d.value" />
+              </el-select>
+            </div>
+            <div class="automation-footer">
+              <span>{{ item.last_run_at ? `上次：${formatTime(item.last_run_at)}` : '暂无执行记录' }}</span>
+              <el-button size="small" type="primary" :loading="automationSaving === item.mode" @click="saveAutomation(item)">
+                保存计划
+              </el-button>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -79,12 +166,32 @@
         </div>
         <div>
           <span>已采集论文</span>
-          <strong>{{ feed.length }}</strong>
+          <strong>{{ displayPapers.length }}</strong>
         </div>
         <div>
-          <span>执行状态</span>
-          <strong>{{ isRunning(mode) ? '运行中' : '就绪' }}</strong>
+          <span>{{ periodLabel }}</span>
+          <strong>{{ currentPeriodKey || '待同步' }}</strong>
         </div>
+        <div :class="['status-tile', statusTone]">
+          <span>执行状态</span>
+          <strong>{{ statusText }}</strong>
+          <small v-if="statusError">{{ statusError }}</small>
+        </div>
+      </div>
+
+      <div v-if="mode !== 'fetch_only'" class="history-strip">
+        <button :class="{ active: !selectedHistory }" @click="selectedHistory = null">
+          当前周期
+        </button>
+        <button
+          v-for="item in historyChoices"
+          :key="item.run.id"
+          :class="{ active: selectedHistory?.run?.id === item.run.id }"
+          @click="selectedHistory = item"
+        >
+          <span>{{ item.run.period_key }}</span>
+          <em>{{ statusLabel(item.run.status) }}</em>
+        </button>
       </div>
 
       <div v-if="mode !== 'fetch_only'" class="view-switch">
@@ -92,16 +199,131 @@
         <button :class="{ active: currentView === 'papers' }" @click="setModeView(mode, 'papers')">新论文</button>
       </div>
 
-      <DigestDocument v-if="mode !== 'fetch_only' && currentView === 'report'" :digest="latestDigest(mode)" :empty-text="`点击“${runLabel}”生成报告`" />
-      <PaperShowcase
-        v-else
-        :papers="feed"
-        :empty-text="mode === 'fetch_only' ? '开始采集后在这里显示新论文' : '暂无采集论文'"
-        @import="importPaper"
-        @open="open"
-        @expand="expandedPaper = $event"
-      />
+      <template v-if="mode === 'fetch_only'">
+        <div class="fetch-summary">
+          <div>
+            <span>本次拉取</span>
+            <strong>{{ fetchSummaryValue('fetched_count') }}</strong>
+          </div>
+          <div>
+            <span>去重后</span>
+            <strong>{{ fetchSummaryValue('deduped_count') }}</strong>
+          </div>
+          <div>
+            <span>本次新增</span>
+            <strong>{{ fetchSummaryValue('tracked_count') }}</strong>
+          </div>
+          <p>{{ fetchSummary.message || '点击开始采集后显示本次采集结果' }}</p>
+        </div>
+        <div class="paper-section-label">本次采集结果</div>
+        <PaperShowcase
+          :papers="displayPapers"
+          :empty-text="fetchEmptyText"
+          @import="importPaper"
+          @open="open"
+          @expand="expandedPaper = $event"
+        />
+        <div class="paper-section-label">最近论文池</div>
+        <PaperShowcase
+          :papers="feed"
+          empty-text="当前订阅还没有保存过论文"
+          @import="importPaper"
+          @open="open"
+          @expand="expandedPaper = $event"
+        />
+      </template>
+      <template v-else>
+        <DigestDocument v-if="currentView === 'report'" :digest="displayDigest" :empty-text="emptyReportText" />
+        <PaperShowcase
+          v-else
+          :papers="displayPapers"
+          empty-text="暂无采集论文"
+          @import="importPaper"
+          @open="open"
+          @expand="expandedPaper = $event"
+        />
+      </template>
     </section>
+
+    <el-dialog v-model="editVisible" title="编辑订阅" width="520px">
+      <el-form label-position="top" class="sub-form">
+        <el-form-item label="名称">
+          <el-input v-model="editForm.name" size="small" />
+        </el-form-item>
+        <el-form-item label="关键词（逗号分隔）">
+          <el-input v-model="editForm.keywords" size="small" />
+        </el-form-item>
+        <el-form-item label="arXiv 分类（可选）">
+          <el-input v-model="editForm.arxiv_category" size="small" />
+        </el-form-item>
+        <div class="tracking-settings">
+          <div class="settings-title">跟踪参数</div>
+          <div class="settings-grid">
+            <el-form-item label="日报采集">
+              <el-input-number v-model="editForm.daily_fetch_limit" :min="1" :max="100" size="small" />
+            </el-form-item>
+            <el-form-item label="日报简报">
+              <el-input-number v-model="editForm.daily_brief_limit" :min="0" :max="editForm.daily_fetch_limit" size="small" />
+            </el-form-item>
+            <el-form-item label="周报采集">
+              <el-input-number v-model="editForm.weekly_fetch_limit" :min="1" :max="200" size="small" />
+            </el-form-item>
+            <el-form-item label="周报简报">
+              <el-input-number v-model="editForm.weekly_brief_limit" :min="0" :max="editForm.weekly_fetch_limit" size="small" />
+            </el-form-item>
+          </div>
+        </div>
+      </el-form>
+      <template #footer>
+        <el-button size="small" @click="editVisible = false">取消</el-button>
+        <el-button size="small" type="primary" :disabled="!editForm.name || !editForm.keywords" @click="saveEditSub">
+          保存修改
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="automationPickerVisible" title="选择自动化订阅" width="680px">
+      <div class="picker-toolbar">
+        <el-input
+          v-model="automationPickerQuery"
+          placeholder="搜索名称、关键词、arXiv 分类"
+          clearable
+          size="small"
+          @keyup.enter="searchAutomationSubscriptions"
+          @clear="searchAutomationSubscriptions"
+        />
+        <el-button size="small" @click="searchAutomationSubscriptions">查询</el-button>
+        <span>已选择 {{ automationDraftIds.length }}/5</span>
+      </div>
+      <el-table :data="automationPickerItems" size="small" height="320" empty-text="暂无订阅">
+        <el-table-column width="52">
+          <template #default="{ row }">
+            <el-checkbox
+              :model-value="automationDraftIds.includes(row.id)"
+              :disabled="!automationDraftIds.includes(row.id) && automationDraftIds.length >= 5"
+              @change="toggleAutomationDraft(row.id)"
+            />
+          </template>
+        </el-table-column>
+        <el-table-column prop="name" label="名称" min-width="130" />
+        <el-table-column prop="keywords" label="关键词" min-width="220" show-overflow-tooltip />
+        <el-table-column label="arXiv" width="90">
+          <template #default="{ row }">{{ row.arxiv_category || 'all' }}</template>
+        </el-table-column>
+      </el-table>
+      <el-pagination
+        v-model:current-page="automationPickerPage"
+        small
+        layout="prev, pager, next, total"
+        :page-size="automationPickerPageSize"
+        :total="automationPickerTotal"
+        @current-change="loadAutomationPickerPage"
+      />
+      <template #footer>
+        <el-button size="small" @click="automationPickerVisible = false">取消</el-button>
+        <el-button size="small" type="primary" @click="confirmAutomationPicker">保存选择</el-button>
+      </template>
+    </el-dialog>
 
     <teleport to="body">
       <transition name="modal-fade">
@@ -140,7 +362,7 @@
 <script setup>
 import { computed, defineComponent, h, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { DocumentAdd, View } from '@element-plus/icons-vue'
 import { marked } from 'marked'
 import api from '../api/client'
@@ -149,16 +371,53 @@ const route = useRoute()
 const router = useRouter()
 
 const subs = ref([])
+const subPageItems = ref([])
+const subQuery = ref('')
+const subPage = ref(1)
+const subPageSize = ref(10)
+const subTotal = ref(0)
 const digests = ref([])
 const feed = ref([])
-const form = ref({ name: '', keywords: '', arxiv_category: '' })
+const automations = ref([])
+const automationSaving = ref('')
+const automationPickerVisible = ref(false)
+const automationPickerMode = ref('')
+const automationDraftIds = ref([])
+const automationPickerQuery = ref('')
+const automationPickerPage = ref(1)
+const automationPickerPageSize = ref(8)
+const automationPickerTotal = ref(0)
+const automationPickerItems = ref([])
+const defaultTrackingConfig = {
+  daily_fetch_limit: 20,
+  daily_brief_limit: 5,
+  weekly_fetch_limit: 40,
+  weekly_brief_limit: 12,
+}
+const emptySubForm = () => ({ name: '', keywords: '', arxiv_category: '', ...defaultTrackingConfig })
+const form = ref(emptySubForm())
+const editVisible = ref(false)
+const editForm = ref({ id: null, is_active: true, ...emptySubForm() })
 const selectedSub = ref(null)
 const runningTasks = ref({})
+const currentRunInfo = ref(null)
+const historyItems = ref([])
+const selectedHistory = ref(null)
+let runContextRequestSeq = 0
 const modeViews = ref({ daily: 'report', weekly: 'report', trends: 'report' })
 const lastError = ref('')
 const llmConfigured = ref(true)
 const expandedPaper = ref(null)
 const cardColors = ['#4a6cf7', '#06b6d4', '#22c55e', '#f97316', '#a855f7']
+const weekdays = [
+  { label: '周一', value: 1 },
+  { label: '周二', value: 2 },
+  { label: '周三', value: 3 },
+  { label: '周四', value: 4 },
+  { label: '周五', value: 5 },
+  { label: '周六', value: 6 },
+  { label: '周日', value: 7 },
+]
 
 const md = (t) => marked.parse(t || '')
 const selectedSubscription = computed(() => subs.value.find(s => s.id === selectedSub.value))
@@ -191,6 +450,32 @@ const runLabel = computed(() => ({
   trends: '生成趋势分析',
   fetch_only: '开始采集',
 }[mode.value] || '运行'))
+const currentPeriodKey = computed(() => currentRunInfo.value?.period_key || '')
+const periodLabel = computed(() => (mode.value === 'weekly' ? '当前周' : '今天'))
+const displayDigest = computed(() => selectedHistory.value?.digest || currentRunInfo.value?.digest || null)
+const displayPapers = computed(() => selectedHistory.value?.papers || currentRunInfo.value?.papers || feed.value)
+const fetchSummary = computed(() => selectedHistory.value?.summary || currentRunInfo.value?.summary || {})
+const fetchEmptyText = computed(() => fetchSummary.value.message || '本次没有新增论文')
+const historyChoices = computed(() => {
+  const currentId = currentRunInfo.value?.run?.id
+  return historyItems.value.filter(item => item.run?.id && item.run.mode === mode.value && item.run.id !== currentId)
+})
+const activeTask = computed(() => selectedHistory.value?.task || currentRunInfo.value?.task || null)
+const activeRun = computed(() => selectedHistory.value?.run || currentRunInfo.value?.run || null)
+const statusText = computed(() => statusLabel(activeTask.value?.status || activeRun.value?.status || 'not_created'))
+const statusError = computed(() => activeTask.value?.error_message || '')
+const statusTone = computed(() => {
+  const status = activeTask.value?.status || activeRun.value?.status || 'not_created'
+  if (status === 'failed') return 'failed'
+  if (status === 'running' || status === 'pending') return 'running'
+  if (status === 'completed') return 'completed'
+  return 'idle'
+})
+const emptyReportText = computed(() => {
+  if (selectedHistory.value) return '这次历史记录没有生成报告'
+  if (statusError.value) return statusError.value
+  return `点击“${runLabel.value}”生成报告`
+})
 
 function normalizeSection(value) {
   const key = String(value || 'daily')
@@ -206,7 +491,10 @@ function runKey(runMode, subId = selectedSub.value) {
 
 function isRunning(runMode, subId = selectedSub.value) {
   const status = runningTasks.value[runKey(runMode, subId)]?.status
-  return status === 'pending' || status === 'running'
+  const backendStatus = runMode === mode.value && subId === selectedSub.value
+    ? (currentRunInfo.value?.task?.status || currentRunInfo.value?.run?.status)
+    : null
+  return ['pending', 'running'].includes(status) || ['pending', 'running'].includes(backendStatus)
 }
 
 function setRunningTask(subId, runMode, task) {
@@ -228,6 +516,94 @@ function modeLabel(runMode) {
   }[runMode] || runMode
 }
 
+function statusLabel(status) {
+  return {
+    not_created: '未生成',
+    pending: '排队中',
+    running: '运行中',
+    completed: '已完成',
+    failed: '失败',
+  }[status] || status || '未生成'
+}
+
+function fetchSummaryValue(key) {
+  const value = fetchSummary.value?.[key]
+  return value === undefined || value === null ? '-' : value
+}
+
+function subLimit(sub, key) {
+  return sub?.[key] ?? defaultTrackingConfig[key]
+}
+
+function normalizedSubPayload(source) {
+  const payload = {
+    name: source.name,
+    keywords: source.keywords,
+    arxiv_category: source.arxiv_category || null,
+    is_active: source.is_active ?? true,
+    daily_fetch_limit: Number(source.daily_fetch_limit) || defaultTrackingConfig.daily_fetch_limit,
+    daily_brief_limit: Number(source.daily_brief_limit) || 0,
+    weekly_fetch_limit: Number(source.weekly_fetch_limit) || defaultTrackingConfig.weekly_fetch_limit,
+    weekly_brief_limit: Number(source.weekly_brief_limit) || 0,
+  }
+  payload.daily_brief_limit = Math.min(payload.daily_brief_limit, payload.daily_fetch_limit)
+  payload.weekly_brief_limit = Math.min(payload.weekly_brief_limit, payload.weekly_fetch_limit)
+  return payload
+}
+
+function openEditSub(sub) {
+  editForm.value = {
+    id: sub.id,
+    name: sub.name,
+    keywords: sub.keywords,
+    arxiv_category: sub.arxiv_category || '',
+    is_active: sub.is_active,
+    daily_fetch_limit: subLimit(sub, 'daily_fetch_limit'),
+    daily_brief_limit: subLimit(sub, 'daily_brief_limit'),
+    weekly_fetch_limit: subLimit(sub, 'weekly_fetch_limit'),
+    weekly_brief_limit: subLimit(sub, 'weekly_brief_limit'),
+  }
+  editVisible.value = true
+}
+
+function subscriptionName(id) {
+  return subs.value.find(s => s.id === id)?.name || `订阅 ${id}`
+}
+
+function automationSelectionText(item) {
+  const ids = item.subscription_ids || []
+  if (!ids.length) return '未选择订阅'
+  const names = ids.slice(0, 3).map(subscriptionName).join('、')
+  return `已选择 ${ids.length}/5：${names}${ids.length > 3 ? ' 等' : ''}`
+}
+
+function openAutomationPicker(item) {
+  automationPickerMode.value = item.mode
+  automationDraftIds.value = [...(item.subscription_ids || [])]
+  automationPickerQuery.value = ''
+  automationPickerPage.value = 1
+  automationPickerVisible.value = true
+  loadAutomationPickerPage()
+}
+
+function toggleAutomationDraft(id) {
+  if (automationDraftIds.value.includes(id)) {
+    automationDraftIds.value = automationDraftIds.value.filter(x => x !== id)
+    return
+  }
+  if (automationDraftIds.value.length >= 5) {
+    ElMessage.warning('最多选择 5 个订阅')
+    return
+  }
+  automationDraftIds.value = [...automationDraftIds.value, id]
+}
+
+function confirmAutomationPicker() {
+  const item = automations.value.find(x => x.mode === automationPickerMode.value)
+  if (item) item.subscription_ids = [...automationDraftIds.value]
+  automationPickerVisible.value = false
+}
+
 function setModeView(runMode, view) {
   modeViews.value = { ...modeViews.value, [runMode]: view }
 }
@@ -243,6 +619,10 @@ function latestDigest(runMode) {
 
 function paperPreview(paper) {
   return (paper.brief_markdown || paper.abstract || '').replace(/[#*`]/g, '')
+}
+
+function paperTags(paper) {
+  return (paper.topic_tags || paper.categories || []).slice(0, 4)
 }
 
 function shortAuthors(authors) {
@@ -264,21 +644,133 @@ function formatApiError(e) {
   return e.message || '请求失败'
 }
 
+function resetRunContext() {
+  runContextRequestSeq += 1
+  currentRunInfo.value = null
+  historyItems.value = []
+  selectedHistory.value = null
+}
+
 async function load() {
   try {
-    const [h, s, d, f] = await Promise.all([
+    const [h, s, f, a] = await Promise.all([
       api.get('/health').catch(() => ({ data: { llm_configured: false } })),
       api.get('/subscriptions'),
-      api.get('/digests'),
       api.get('/tracker/feed', { params: selectedSub.value ? { subscription_id: selectedSub.value } : {} }),
+      api.get('/tracker/automations'),
     ])
     llmConfigured.value = h.data.llm_configured
     subs.value = s.data
-    digests.value = d.data
     feed.value = f.data
+    automations.value = a.data.map(normalizeAutomation)
     if (subs.value.length && !selectedSub.value) selectedSub.value = subs.value[0].id
+    await loadSubscriptionsPage()
+    await loadRunContext()
   } catch (e) {
     lastError.value = `加载数据失败：${formatApiError(e)}`
+  }
+}
+
+async function loadSubscriptionsPage() {
+  const { data } = await api.get('/subscriptions', {
+    params: {
+      q: subQuery.value || undefined,
+      page: subPage.value,
+      page_size: subPageSize.value,
+    },
+  })
+  subPageItems.value = data.items
+  subTotal.value = data.total
+}
+
+function searchSubscriptions() {
+  subPage.value = 1
+  loadSubscriptionsPage()
+}
+
+function handleSubPageSizeChange(size) {
+  subPageSize.value = size
+  subPage.value = 1
+  loadSubscriptionsPage()
+}
+
+async function loadAutomationPickerPage() {
+  const { data } = await api.get('/subscriptions', {
+    params: {
+      q: automationPickerQuery.value || undefined,
+      page: automationPickerPage.value,
+      page_size: automationPickerPageSize.value,
+    },
+  })
+  automationPickerItems.value = data.items
+  automationPickerTotal.value = data.total
+}
+
+function searchAutomationSubscriptions() {
+  automationPickerPage.value = 1
+  loadAutomationPickerPage()
+}
+
+function normalizeAutomation(item) {
+  return {
+    ...item,
+    subscription_ids: item.subscription_ids || [],
+    run_time: item.run_time || (item.mode === 'weekly' ? '09:30' : '09:00'),
+    weekday: item.weekday || 1,
+  }
+}
+
+async function saveAutomation(item) {
+  if (item.is_enabled && !item.subscription_ids.length) {
+    ElMessage.warning('请至少选择一个订阅')
+    return
+  }
+  automationSaving.value = item.mode
+  try {
+    const { data } = await api.put(`/tracker/automations/${item.mode}`, {
+      is_enabled: item.is_enabled,
+      subscription_ids: item.subscription_ids.slice(0, 5),
+      run_time: item.run_time,
+      weekday: item.mode === 'weekly' ? item.weekday : null,
+    })
+    const idx = automations.value.findIndex(x => x.mode === item.mode)
+    if (idx >= 0) automations.value[idx] = normalizeAutomation(data)
+    ElMessage.success('自动化计划已保存')
+  } catch (e) {
+    lastError.value = formatApiError(e)
+    ElMessage.error(lastError.value)
+  } finally {
+    automationSaving.value = ''
+  }
+}
+
+async function loadRunContext() {
+  if (!selectedSub.value || !mode.value) {
+    resetRunContext()
+    return
+  }
+  const requestId = ++runContextRequestSeq
+  const requestSub = selectedSub.value
+  const requestMode = mode.value
+  currentRunInfo.value = null
+  historyItems.value = []
+  selectedHistory.value = null
+  const params = { subscription_id: requestSub, mode: requestMode }
+  const [current, history] = await Promise.all([
+    api.get('/tracker/runs/current', { params }),
+    requestMode === 'fetch_only'
+      ? Promise.resolve({ data: [] })
+      : api.get('/tracker/runs/history', { params: { ...params, limit: 24 } }),
+  ])
+  if (requestId !== runContextRequestSeq || selectedSub.value !== requestSub || mode.value !== requestMode) {
+    return
+  }
+  currentRunInfo.value = current.data?.run?.mode && current.data.run.mode !== requestMode
+    ? { ...current.data, run: null, task: null, digest: null }
+    : current.data
+  historyItems.value = history.data.filter(item => item.run?.mode === requestMode)
+  if (selectedHistory.value && !historyItems.value.some(item => item.run.id === selectedHistory.value?.run?.id)) {
+    selectedHistory.value = null
   }
 }
 
@@ -290,10 +782,12 @@ async function pollResults(taskId, runMode, subId, attempts = 40) {
       if (task.status === 'failed') {
         lastError.value = task.error_message || '任务失败'
         clearRunningTask(subId, runMode)
+        if (selectedSub.value === subId) await load()
         return
       }
       if (task.status === 'completed') {
         clearRunningTask(subId, runMode)
+        selectedHistory.value = null
         if (selectedSub.value === subId) await load()
         if (runMode !== 'fetch_only') setModeView(runMode, 'report')
         ElMessage.success(`${modeLabel(runMode)}已完成`)
@@ -315,11 +809,57 @@ async function createSub() {
   }
   lastError.value = ''
   try {
-    const { data } = await api.post('/subscriptions', form.value)
+    const { data } = await api.post('/subscriptions', normalizedSubPayload(form.value))
     ElMessage.success('订阅已保存')
-    form.value = { name: '', keywords: '', arxiv_category: '' }
+    form.value = emptySubForm()
     await load()
     selectedSub.value = data.id
+    subPage.value = 1
+    await loadSubscriptionsPage()
+  } catch (e) {
+    lastError.value = formatApiError(e)
+    ElMessage.error(lastError.value)
+  }
+}
+
+async function saveEditSub() {
+  if (!editForm.value.id || !editForm.value.name || !editForm.value.keywords) {
+    ElMessage.warning('请填写名称和关键词')
+    return
+  }
+  lastError.value = ''
+  try {
+    const { id, ...source } = editForm.value
+    const { data } = await api.put(`/subscriptions/${id}`, normalizedSubPayload(source))
+    ElMessage.success('订阅已更新')
+    editVisible.value = false
+    await load()
+    selectedSub.value = data.id
+    await loadSubscriptionsPage()
+  } catch (e) {
+    lastError.value = formatApiError(e)
+    ElMessage.error(lastError.value)
+  }
+}
+
+async function deleteSub(sub) {
+  try {
+    await ElMessageBox.confirm(
+      `确定删除订阅「${sub.name}」吗？已生成的日报/周报历史会保留，自动化计划会自动移除它。`,
+      '删除订阅',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await api.delete(`/subscriptions/${sub.id}`)
+    ElMessage.success('订阅已删除')
+    if (selectedSub.value === sub.id) selectedSub.value = null
+    const maxPage = Math.max(1, Math.ceil((subTotal.value - 1) / subPageSize.value))
+    if (subPage.value > maxPage) subPage.value = maxPage
+    await load()
+    if (!selectedSub.value && subs.value.length) selectedSub.value = subs.value[0].id
   } catch (e) {
     lastError.value = formatApiError(e)
     ElMessage.error(lastError.value)
@@ -351,6 +891,7 @@ async function run(runMode) {
 
     if (status === 'completed') {
       clearRunningTask(subId, runMode)
+      selectedHistory.value = null
       if (selectedSub.value === subId) await load()
       if (runMode !== 'fetch_only') setModeView(runMode, 'report')
       ElMessage.success(reused ? '已有结果，已加载现有内容' : `${modeLabel(runMode)}已完成`)
@@ -362,6 +903,7 @@ async function run(runMode) {
   } catch (e) {
     clearRunningTask(subId, runMode)
     lastError.value = formatApiError(e)
+    if (selectedSub.value === subId) await load()
     ElMessage.error(lastError.value)
   }
 }
@@ -380,13 +922,16 @@ function open(url) {
 }
 
 watch(selectedSub, () => {
+  resetRunContext()
   load()
 })
 
 watch(section, (value) => {
+  resetRunContext()
   if (String(route.query.tab || '') !== value && !route.query.tab) {
     router.replace({ path: '/tracker', query: { tab: value } })
   }
+  load()
 })
 
 onMounted(load)
@@ -429,31 +974,43 @@ const PaperShowcase = defineComponent({
             h('strong', `${props.papers.length} 篇论文 · ${props.papers.filter(p => p.brief_markdown).length} 篇已生成简报`),
           ]),
         ]),
-        h('div', { class: 'cards-grid' }, props.papers.slice(0, 3).map((p, idx) => h('button', {
+        h('div', { class: 'cards-grid' }, props.papers.slice(0, 3).map((p, idx) => h('article', {
           class: 'paper-card',
-          key: p.id,
+          key: p.id || p.arxiv_id,
           style: { '--accent': cardColors[idx % cardColors.length] },
           onClick: () => emit('expand', p),
         }, [
-          h('div', { class: 'pc-cover' }, [
-            h('div', { class: 'pc-cover-glow' }),
-            h('div', { class: 'pc-cover-index' }, String(idx + 1).padStart(2, '0')),
-            h('div', { class: 'pc-cover-tags' }, (p.topic_tags || p.categories || []).slice(0, 2).map(t => h('span', { class: 'pc-tag', key: t }, t))),
-          ]),
-          h('div', { class: 'pc-body' }, [
+          h('div', { class: 'pc-rank' }, String(idx + 1).padStart(2, '0')),
+          h('div', { class: 'pc-content' }, [
             h('h3', { class: 'pc-title' }, p.title),
-            h('p', { class: 'pc-authors' }, shortAuthors(p.authors)),
-            h('span', { class: 'pc-mode-tag' }, p.brief_markdown ? '已生成简报' : '摘要'),
-            h('p', { class: 'pc-abstract' }, `${paperPreview(p).slice(0, 120)}${paperPreview(p).length > 120 ? '...' : ''}`),
-            p.relevance_score ? h('div', { class: 'pc-score' }, [
-              h('div', { class: 'pc-score-track' }, h('div', { class: 'pc-score-bar', style: { width: `${p.relevance_score * 100}%` } })),
-              h('span', `${(p.relevance_score * 100).toFixed(0)}%`),
-            ]) : null,
+            h('div', { class: 'pc-meta' }, [
+              h('span', shortAuthors(p.authors) || '未知作者'),
+              p.arxiv_id ? h('span', `arXiv: ${p.arxiv_id}`) : null,
+            ]),
+            h('div', { class: 'pc-tags' }, [
+              h('span', { class: 'pc-mode-tag' }, p.brief_markdown ? '已生成简报' : '摘要'),
+              ...paperTags(p).map(t => h('span', { class: 'pc-tag', key: t }, t)),
+            ]),
+            h('p', { class: 'pc-abstract' }, paperPreview(p)),
+          ]),
+          h('div', { class: 'pc-footer', onClick: e => e.stopPropagation() }, [
+            h('div', { class: 'pc-score' }, [
+              h('span', '相关度'),
+              h('div', { class: 'pc-score-track' }, h('div', {
+                class: 'pc-score-bar',
+                style: { width: `${Math.round((p.relevance_score || 0) * 100)}%` },
+              })),
+              h('em', p.relevance_score ? `${(p.relevance_score * 100).toFixed(0)}%` : '--'),
+            ]),
+            h('div', { class: 'pc-actions' }, [
+              h('button', { onClick: () => emit('import', p) }, '导入'),
+              p.pdf_url ? h('button', { onClick: () => emit('open', p.pdf_url) }, 'PDF') : null,
+            ]),
           ]),
         ]))),
         props.papers.length > 3 ? h('div', { class: 'paper-more' }, [
           h('div', { class: 'paper-more-title' }, `更多论文（${props.papers.length - 3} 篇）`),
-          ...props.papers.slice(3).map(p => h('div', { class: 'paper-row', key: p.id, onClick: () => emit('expand', p) }, [
+          ...props.papers.slice(3).map(p => h('div', { class: 'paper-row', key: p.id || p.arxiv_id, onClick: () => emit('expand', p) }, [
             h('div', { class: 'paper-row-main' }, [
               h('strong', p.title),
               h('span', `${shortAuthors(p.authors)}${p.arxiv_id ? ` · ${p.arxiv_id}` : ''} · ${p.brief_markdown ? '已生成简报' : '摘要'}`),
@@ -520,11 +1077,15 @@ const PaperShowcase = defineComponent({
   gap: 16px;
 }
 .sub-editor,
-.sub-directory {
+.sub-directory,
+.automation-panel {
   background: #fff;
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 16px;
+}
+.automation-panel {
+  grid-column: 1 / -1;
 }
 .section-head h2 {
   margin: 0;
@@ -538,6 +1099,48 @@ const PaperShowcase = defineComponent({
 }
 .sub-form :deep(.el-form-item) {
   margin-bottom: 12px;
+}
+.tracking-settings {
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  background: #fafafa;
+  padding: 10px 12px 2px;
+  margin-bottom: 12px;
+}
+.settings-title {
+  color: #111;
+  font-size: 12px;
+  font-weight: 750;
+  margin-bottom: 8px;
+}
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 10px;
+}
+.settings-grid :deep(.el-input-number) {
+  width: 100%;
+}
+.sub-toolbar,
+.picker-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.sub-toolbar :deep(.el-input),
+.picker-toolbar :deep(.el-input) {
+  max-width: 320px;
+}
+.picker-toolbar span {
+  color: var(--muted);
+  font-size: 12px;
+  margin-left: auto;
+}
+.sub-table {
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  margin-bottom: 10px;
 }
 .sub-list {
   display: flex;
@@ -567,6 +1170,10 @@ const PaperShowcase = defineComponent({
   min-width: 0;
   gap: 3px;
 }
+.sub-row-side {
+  align-items: flex-end;
+  flex-shrink: 0;
+}
 .sub-row strong {
   color: #111;
   font-size: 13px;
@@ -577,6 +1184,74 @@ const PaperShowcase = defineComponent({
   font-size: 12px;
   font-style: normal;
 }
+.sub-row b {
+  color: #4a6cf7;
+  font-size: 12px;
+  font-weight: 700;
+}
+.automation-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.automation-card {
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+}
+.automation-card-head,
+.automation-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.automation-card-head > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.automation-card-head strong {
+  color: #111;
+  font-size: 14px;
+}
+.automation-card-head small,
+.automation-footer span {
+  color: var(--muted);
+  font-size: 12px;
+}
+.automation-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.automation-controls :deep(.el-date-editor),
+.automation-controls :deep(.el-select) {
+  width: 100%;
+}
+.automation-selected {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  background: #fafafa;
+  padding: 8px 10px;
+}
+.automation-selected span {
+  color: var(--text-secondary);
+  flex: 1;
+  font-size: 12px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .mode-workspace {
   display: flex;
   flex-direction: column;
@@ -584,7 +1259,7 @@ const PaperShowcase = defineComponent({
 }
 .context-strip {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
 }
 .context-strip > div {
@@ -603,6 +1278,99 @@ const PaperShowcase = defineComponent({
 .context-strip strong {
   color: #111;
   font-size: 14px;
+}
+.context-strip small {
+  color: #b42318;
+  display: -webkit-box;
+  font-size: 11px;
+  line-height: 1.35;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.status-tile.completed {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+}
+.status-tile.running {
+  border-color: #bfdbfe;
+  background: #eff6ff;
+}
+.status-tile.failed {
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+.history-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.history-strip button {
+  flex: 0 0 auto;
+  min-width: 96px;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  background: #fff;
+  color: #111;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  text-align: left;
+}
+.history-strip button.active,
+.history-strip button:hover {
+  border-color: #4a6cf7;
+  background: #f6f8ff;
+}
+.history-strip span {
+  font-size: 12px;
+  font-weight: 750;
+}
+.history-strip em {
+  color: var(--muted);
+  font-size: 11px;
+  font-style: normal;
+}
+.fetch-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 140px)) 1fr;
+  gap: 10px;
+  align-items: stretch;
+}
+.fetch-summary > div,
+.fetch-summary > p {
+  margin: 0;
+  background: #fff;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.fetch-summary > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.fetch-summary span {
+  color: var(--muted);
+  font-size: 11px;
+}
+.fetch-summary strong {
+  color: #111;
+  font-size: 18px;
+}
+.fetch-summary p {
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.paper-section-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 800;
+  margin-top: 2px;
 }
 .view-switch {
   display: inline-grid;
@@ -707,14 +1475,15 @@ const PaperShowcase = defineComponent({
 }
 .cards-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: 1fr;
+  gap: 12px;
   align-items: stretch;
 }
 .paper-card {
-  height: 284px;
   display: grid;
-  grid-template-rows: 86px 1fr;
+  grid-template-columns: 62px minmax(0, 1fr);
+  grid-template-rows: 1fr 42px;
+  height: 268px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: #fff;
@@ -726,107 +1495,112 @@ const PaperShowcase = defineComponent({
   transition: transform 0.18s, box-shadow 0.18s;
 }
 .paper-card:hover {
-  transform: translateY(-3px);
+  transform: translateY(-2px);
   box-shadow: 0 8px 24px rgba(0,0,0,0.1);
 }
-.pc-cover {
-  background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent), #000 28%));
-  position: relative;
-  overflow: hidden;
-}
-.pc-cover-glow {
-  position: absolute;
-  inset: 0;
-  background: radial-gradient(circle at 28% 45%, rgba(255,255,255,0.18), transparent 62%);
-}
-.pc-cover-index {
-  position: absolute;
-  top: 10px;
-  left: 14px;
-  color: rgba(255,255,255,0.24);
-  font-size: 30px;
+.pc-rank {
+  grid-row: 1 / 3;
+  background: color-mix(in srgb, var(--accent), #fff 88%);
+  border-right: 3px solid var(--accent);
+  color: var(--accent);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  font-size: 24px;
   font-weight: 850;
   line-height: 1;
+  padding-top: 18px;
 }
-.pc-cover-tags {
-  position: absolute;
-  bottom: 10px;
-  left: 12px;
-  right: 12px;
-  display: flex;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-.pc-tag {
-  max-width: 120px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 2px 8px;
-  background: rgba(255,255,255,0.2);
-  border-radius: 999px;
-  color: rgba(255,255,255,0.92);
-  font-size: 10px;
-  font-weight: 650;
-}
-.pc-body {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  padding: 12px 14px 14px;
+.pc-content {
+  min-width: 0;
+  display: grid;
+  grid-template-rows: 74px 22px 30px 1fr;
+  gap: 8px;
+  padding: 16px 18px 10px;
 }
 .pc-title {
-  min-height: 38px;
-  margin: 0 0 5px;
+  margin: 0;
   color: #111;
   display: -webkit-box;
-  font-size: 13px;
-  font-weight: 750;
-  line-height: 1.42;
+  font-size: 17px;
+  font-weight: 760;
+  line-height: 1.45;
   overflow: hidden;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
 }
-.pc-authors {
-  height: 16px;
-  margin: 0 0 7px;
+.pc-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.pc-meta span {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.pc-tags {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.pc-tag {
+  flex: 0 1 auto;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 8px;
+  background: var(--bg-secondary);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
 }
 .pc-mode-tag {
   display: inline-flex;
-  width: fit-content;
-  padding: 2px 7px;
+  flex: 0 0 auto;
+  padding: 3px 8px;
   border-radius: 999px;
-  background: var(--bg-secondary);
-  color: var(--muted);
-  font-size: 10px;
+  background: color-mix(in srgb, var(--accent), #fff 88%);
+  color: color-mix(in srgb, var(--accent), #000 18%);
+  font-size: 11px;
   font-weight: 650;
-  margin-bottom: 7px;
 }
 .pc-abstract {
-  flex: 1;
-  margin: 0 0 8px;
+  margin: 0;
   color: var(--text-secondary);
   display: -webkit-box;
-  font-size: 12px;
-  line-height: 1.55;
+  font-size: 13px;
+  line-height: 1.6;
   overflow: hidden;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
+  -webkit-line-clamp: 5;
+}
+.pc-footer {
+  grid-column: 2;
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  border-top: 1px solid var(--border-light);
+  padding: 0 18px;
 }
 .pc-score {
   display: flex;
   align-items: center;
-  gap: 7px;
-  margin-top: auto;
+  gap: 8px;
+  min-width: 0;
 }
 .pc-score-track {
-  flex: 1;
-  max-width: 92px;
+  width: min(180px, 42%);
   height: 3px;
   background: var(--bg-secondary);
   border-radius: 999px;
@@ -838,7 +1612,27 @@ const PaperShowcase = defineComponent({
 }
 .pc-score span {
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
+}
+.pc-score em {
+  color: #111;
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 700;
+  min-width: 28px;
+}
+.pc-actions {
+  display: flex;
+  gap: 6px;
+}
+.pc-actions button {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+  color: #333;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 5px 10px;
 }
 .paper-more {
   margin-top: 4px;
@@ -1036,11 +1830,13 @@ const PaperShowcase = defineComponent({
     min-width: 0;
   }
   .subscriptions-workspace,
-  .context-strip {
+  .context-strip,
+  .automation-grid,
+  .fetch-summary {
     grid-template-columns: 1fr;
   }
   .cards-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: 1fr;
   }
 }
 @media (max-width: 640px) {
@@ -1111,14 +1907,15 @@ const PaperShowcase = defineComponent({
 }
 .mode-workspace :deep(.cards-grid) {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: 1fr;
+  gap: 12px;
   align-items: stretch;
 }
 .mode-workspace :deep(.paper-card) {
-  height: 284px;
   display: grid;
-  grid-template-rows: 86px 1fr;
+  grid-template-columns: 62px minmax(0, 1fr);
+  grid-template-rows: 1fr 42px;
+  height: 268px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: #fff;
@@ -1130,107 +1927,112 @@ const PaperShowcase = defineComponent({
   transition: transform 0.18s, box-shadow 0.18s;
 }
 .mode-workspace :deep(.paper-card:hover) {
-  transform: translateY(-3px);
+  transform: translateY(-2px);
   box-shadow: 0 8px 24px rgba(0,0,0,0.1);
 }
-.mode-workspace :deep(.pc-cover) {
-  background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent), #000 28%));
-  position: relative;
-  overflow: hidden;
-}
-.mode-workspace :deep(.pc-cover-glow) {
-  position: absolute;
-  inset: 0;
-  background: radial-gradient(circle at 28% 45%, rgba(255,255,255,0.18), transparent 62%);
-}
-.mode-workspace :deep(.pc-cover-index) {
-  position: absolute;
-  top: 10px;
-  left: 14px;
-  color: rgba(255,255,255,0.24);
-  font-size: 30px;
+.mode-workspace :deep(.pc-rank) {
+  grid-row: 1 / 3;
+  background: color-mix(in srgb, var(--accent), #fff 88%);
+  border-right: 3px solid var(--accent);
+  color: var(--accent);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  font-size: 24px;
   font-weight: 850;
   line-height: 1;
+  padding-top: 18px;
 }
-.mode-workspace :deep(.pc-cover-tags) {
-  position: absolute;
-  bottom: 10px;
-  left: 12px;
-  right: 12px;
-  display: flex;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-.mode-workspace :deep(.pc-tag) {
-  max-width: 120px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 2px 8px;
-  background: rgba(255,255,255,0.2);
-  border-radius: 999px;
-  color: rgba(255,255,255,0.92);
-  font-size: 10px;
-  font-weight: 650;
-}
-.mode-workspace :deep(.pc-body) {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  padding: 12px 14px 14px;
+.mode-workspace :deep(.pc-content) {
+  min-width: 0;
+  display: grid;
+  grid-template-rows: 74px 22px 30px 1fr;
+  gap: 8px;
+  padding: 16px 18px 10px;
 }
 .mode-workspace :deep(.pc-title) {
-  min-height: 38px;
-  margin: 0 0 5px;
+  margin: 0;
   color: #111;
   display: -webkit-box;
-  font-size: 13px;
-  font-weight: 750;
-  line-height: 1.42;
+  font-size: 17px;
+  font-weight: 760;
+  line-height: 1.45;
   overflow: hidden;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
 }
-.mode-workspace :deep(.pc-authors) {
-  height: 16px;
-  margin: 0 0 7px;
+.mode-workspace :deep(.pc-meta) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.mode-workspace :deep(.pc-meta span) {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.mode-workspace :deep(.pc-tags) {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.mode-workspace :deep(.pc-tag) {
+  flex: 0 1 auto;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 8px;
+  background: var(--bg-secondary);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
 }
 .mode-workspace :deep(.pc-mode-tag) {
   display: inline-flex;
-  width: fit-content;
-  padding: 2px 7px;
+  flex: 0 0 auto;
+  padding: 3px 8px;
   border-radius: 999px;
-  background: var(--bg-secondary);
-  color: var(--muted);
-  font-size: 10px;
+  background: color-mix(in srgb, var(--accent), #fff 88%);
+  color: color-mix(in srgb, var(--accent), #000 18%);
+  font-size: 11px;
   font-weight: 650;
-  margin-bottom: 7px;
 }
 .mode-workspace :deep(.pc-abstract) {
-  flex: 1;
-  margin: 0 0 8px;
+  margin: 0;
   color: var(--text-secondary);
   display: -webkit-box;
-  font-size: 12px;
-  line-height: 1.55;
+  font-size: 13px;
+  line-height: 1.6;
   overflow: hidden;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
+  -webkit-line-clamp: 5;
+}
+.mode-workspace :deep(.pc-footer) {
+  grid-column: 2;
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  border-top: 1px solid var(--border-light);
+  padding: 0 18px;
 }
 .mode-workspace :deep(.pc-score) {
   display: flex;
   align-items: center;
-  gap: 7px;
-  margin-top: auto;
+  gap: 8px;
+  min-width: 0;
 }
 .mode-workspace :deep(.pc-score-track) {
-  flex: 1;
-  max-width: 92px;
+  width: min(180px, 42%);
   height: 3px;
   background: var(--bg-secondary);
   border-radius: 999px;
@@ -1242,7 +2044,27 @@ const PaperShowcase = defineComponent({
 }
 .mode-workspace :deep(.pc-score span) {
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
+}
+.mode-workspace :deep(.pc-score em) {
+  color: #111;
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 700;
+  min-width: 28px;
+}
+.mode-workspace :deep(.pc-actions) {
+  display: flex;
+  gap: 6px;
+}
+.mode-workspace :deep(.pc-actions button) {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+  color: #333;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 5px 10px;
 }
 .mode-workspace :deep(.paper-more) {
   margin-top: 4px;
@@ -1310,7 +2132,7 @@ const PaperShowcase = defineComponent({
 }
 @media (max-width: 980px) {
   .mode-workspace :deep(.cards-grid) {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: 1fr;
   }
 }
 @media (max-width: 640px) {
