@@ -1,13 +1,27 @@
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import delete, func, or_, select, update
+from datetime import datetime
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import get_db
-from app.models.entities import Digest, Subscription, TrackedPaper, TrackerAutomation, TrackerRun
+from app.core.database import async_session, get_db
+from app.models.entities import AgentTask, Subscription, TrackerAutomation
 from app.schemas.common import MessageResponse, SubscriptionCreate, SubscriptionOut, SubscriptionUpdate
+from app.services.subscription_strategy import (
+    generate_subscription_strategy,
+    normalize_arxiv_category,
+    subscription_search_query,
+)
 from app.services.tracker_service import get_or_create_tracker_run, run_tracker_workflow
 
 router = APIRouter()
+
+
+async def _run_digest_background(task_id: int, payload: dict) -> None:
+    async with async_session() as db:
+        task = await db.get(AgentTask, task_id)
+        if task:
+            await run_tracker_workflow(db, task, **payload)
 
 
 @router.get("")
@@ -17,14 +31,17 @@ async def list_subscriptions(
     page_size: int | None = None,
     db: AsyncSession = Depends(get_db),
 ):
-    filters = []
+    filters = [Subscription.deleted_at.is_(None)]
     if q:
         pattern = f"%{q.strip()}%"
         filters.append(
             or_(
                 Subscription.name.like(pattern),
                 Subscription.keywords.like(pattern),
+                Subscription.user_query.like(pattern),
+                Subscription.search_query.like(pattern),
                 Subscription.arxiv_category.like(pattern),
+                Subscription.arxiv_category_label.like(pattern),
             )
         )
     base = select(Subscription).where(*filters).order_by(Subscription.id.desc())
@@ -47,10 +64,24 @@ async def list_subscriptions(
 
 @router.post("", response_model=SubscriptionOut)
 async def create_subscription(body: SubscriptionCreate, db: AsyncSession = Depends(get_db)):
+    try:
+        category, category_label = normalize_arxiv_category(body.arxiv_category)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    search_query, strategy = await generate_subscription_strategy(
+        name=body.name,
+        arxiv_category=category,
+        arxiv_category_label=category_label,
+        user_query=body.user_query or body.keywords or "",
+    )
     sub = Subscription(
         name=body.name,
-        keywords=body.keywords,
-        arxiv_category=body.arxiv_category,
+        keywords=body.user_query or body.keywords or "",
+        user_query=body.user_query or body.keywords or "",
+        search_query=search_query,
+        query_strategy=strategy,
+        arxiv_category=category,
+        arxiv_category_label=category_label,
         daily_fetch_limit=body.daily_fetch_limit,
         daily_brief_limit=body.daily_brief_limit,
         weekly_fetch_limit=body.weekly_fetch_limit,
@@ -69,11 +100,25 @@ async def update_subscription(
     db: AsyncSession = Depends(get_db),
 ):
     sub = await db.get(Subscription, sub_id)
-    if not sub:
+    if not sub or sub.deleted_at:
         raise HTTPException(404, "订阅不存在")
+    try:
+        category, category_label = normalize_arxiv_category(body.arxiv_category)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    search_query, strategy = await generate_subscription_strategy(
+        name=body.name,
+        arxiv_category=category,
+        arxiv_category_label=category_label,
+        user_query=body.user_query or body.keywords or "",
+    )
     sub.name = body.name
-    sub.keywords = body.keywords
-    sub.arxiv_category = body.arxiv_category
+    sub.keywords = body.user_query or body.keywords or ""
+    sub.user_query = body.user_query or body.keywords or ""
+    sub.search_query = search_query
+    sub.query_strategy = strategy
+    sub.arxiv_category = category
+    sub.arxiv_category_label = category_label
     sub.is_active = body.is_active
     sub.daily_fetch_limit = body.daily_fetch_limit
     sub.daily_brief_limit = body.daily_brief_limit
@@ -87,7 +132,7 @@ async def update_subscription(
 @router.delete("/{sub_id}", response_model=MessageResponse)
 async def delete_subscription(sub_id: int, db: AsyncSession = Depends(get_db)):
     sub = await db.get(Subscription, sub_id)
-    if not sub:
+    if not sub or sub.deleted_at:
         raise HTTPException(404, "订阅不存在")
 
     automations = await db.execute(select(TrackerAutomation))
@@ -98,35 +143,34 @@ async def delete_subscription(sub_id: int, db: AsyncSession = Depends(get_db)):
             automation.is_enabled = False
             automation.next_run_at = None
 
-    await db.execute(update(TrackerRun).where(TrackerRun.subscription_id == sub_id).values(subscription_id=None))
-    await db.execute(update(Digest).where(Digest.subscription_id == sub_id).values(subscription_id=None))
-    await db.execute(delete(TrackedPaper).where(TrackedPaper.subscription_id == sub_id))
-    await db.delete(sub)
+    sub.is_active = False
+    sub.deleted_at = datetime.now()
     await db.commit()
     return MessageResponse(message="订阅已删除", data={"deleted_id": sub_id})
 
 
 def _limits_for_mode(sub: Subscription, mode: str) -> tuple[int, int]:
     if mode == "weekly":
-        return sub.weekly_fetch_limit or 40, sub.weekly_brief_limit or 12
-    return sub.daily_fetch_limit or 20, sub.daily_brief_limit or 5
+        return sub.weekly_fetch_limit or 15, sub.weekly_brief_limit or 4
+    return sub.daily_fetch_limit or 6, sub.daily_brief_limit or 2
 
 
 @router.post("/{sub_id}/run-digest", response_model=MessageResponse)
 async def run_digest(
     sub_id: int,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     mode: str = "daily",
 ):
     sub = await db.get(Subscription, sub_id)
-    if not sub:
+    if not sub or sub.deleted_at:
         raise HTTPException(404, "订阅不存在")
     fetch_limit, brief_limit = _limits_for_mode(sub, mode)
 
     run_kwargs = {
         "mode": mode,
         "subscription_id": sub_id,
-        "keywords": sub.keywords,
+        "keywords": subscription_search_query(sub),
         "arxiv_category": sub.arxiv_category,
         "max_results": fetch_limit,
         "brief_limit": brief_limit,
@@ -155,25 +199,15 @@ async def run_digest(
             },
         )
 
-    try:
-        await run_tracker_workflow(db, task, **payload)
-    except Exception as e:
-        await db.refresh(task)
-        err = task.error_message or str(e)
-        if "no such column" in err.lower() or "no such table" in err.lower():
-            err = f"{err} - 请完全退出应用后重新启动 start_app.bat（将自动升级数据库）"
-        raise HTTPException(500, err) from e
-
-    await db.refresh(tracker_run)
-    await db.refresh(task)
+    background_tasks.add_task(_run_digest_background, task.id, payload)
     return MessageResponse(
-        message=f"TrackerAgent 已完成（模式: {mode}）",
+        message=f"TrackerAgent 任务已排队（模式: {mode}）",
         task_id=task.id,
         data={
             "reused": False,
             "status": task.status.value,
             "tracker_run_id": tracker_run.id,
-            "digest_id": tracker_run.digest_id,
+            "digest_id": None,
             "period_key": tracker_run.period_key,
         },
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from datetime import date, timedelta
 
@@ -18,6 +19,7 @@ from app.agents.tracker_tools import (
     tool_papers_rank_cluster,
 )
 from app.models.entities import AgentTask, Digest, Paper, Subscription, TaskStatus, TrackedPaper, TrackerRun
+from app.services.subscription_strategy import subscription_search_query
 
 
 BRIEF_LIMIT_BY_MODE = {
@@ -231,6 +233,38 @@ async def _save_tracked(
     return saved
 
 
+def _top_categories(papers: list[dict], limit: int = 5) -> list[dict]:
+    counts: dict[str, int] = {}
+    for paper in papers:
+        for category in paper.get("categories") or []:
+            counts[category] = counts.get(category, 0) + 1
+    return [
+        {"category": category, "count": count}
+        for category, count in sorted(counts.items(), key=lambda item: item[1], reverse=True)[:limit]
+    ]
+
+
+def _fetch_quality_message(
+    *,
+    fetched_count: int,
+    deduped_count: int,
+    tracked_count: int,
+    top_categories: list[dict],
+) -> str:
+    duplicate_count = max(fetched_count - deduped_count, 0)
+    category_text = "、".join(f"{item['category']}({item['count']})" for item in top_categories) or "暂无"
+    if tracked_count:
+        base = f"本次新增 {tracked_count} 篇论文，主要分类：{category_text}。"
+    else:
+        base = "本次没有新增论文，可能是 arXiv 暂无新结果或已被去重。"
+
+    if fetched_count and duplicate_count / max(fetched_count, 1) >= 0.7:
+        return f"{base} 去重率较高，说明该订阅近期重复结果较多，可以考虑微调研究方向。"
+    if fetched_count and tracked_count <= 1:
+        return f"{base} 新增较少，说明该方向今天更新不多，或关键词较窄。"
+    return f"{base} 采集质量正常，可继续生成日报或导入重点论文。"
+
+
 async def run_tracker_workflow(
     db: AsyncSession,
     task: AgentTask,
@@ -266,13 +300,13 @@ async def run_tracker_workflow(
     sub: Subscription | None = None
     if subscription_id:
         sub = await db.get(Subscription, subscription_id)
-        if not sub:
+        if not sub or sub.deleted_at:
             task.status = TaskStatus.failed
             if tracker_run:
                 tracker_run.status = TaskStatus.failed
             await db.commit()
             raise ValueError("订阅不存在")
-        keywords = sub.keywords
+        keywords = subscription_search_query(sub)
         arxiv_category = sub.arxiv_category
 
     kw = keywords or "machine learning"
@@ -282,7 +316,7 @@ async def run_tracker_workflow(
     try:
         tools_used = []
         # --- Tool 1: arxiv_daily_fetch ---
-        papers, m1 = tool_arxiv_daily_fetch(kw, arxiv_category, max_results)
+        papers, m1 = await asyncio.to_thread(tool_arxiv_daily_fetch, kw, arxiv_category, max_results)
         fetched_count = len(papers)
         await _log(logger, "call_tool:arxiv_daily_fetch", m1, f"拉取 arXiv 最新论文，关键词: {kw}")
 
@@ -303,15 +337,18 @@ async def run_tracker_workflow(
             task.status = TaskStatus.completed
             if tracker_run:
                 tracker_run.status = TaskStatus.completed
+            top_categories = _top_categories(papers)
             fetch_summary = {
                 "fetched_count": fetched_count,
                 "deduped_count": deduped_count,
                 "duplicate_count": max(fetched_count - deduped_count, 0),
                 "tracked_count": len(saved),
-                "message": (
-                    f"本次新增 {len(saved)} 篇论文"
-                    if saved
-                    else "本次没有新增论文，可能是 arXiv 暂无新结果或已被去重"
+                "top_categories": top_categories,
+                "message": _fetch_quality_message(
+                    fetched_count=fetched_count,
+                    deduped_count=deduped_count,
+                    tracked_count=len(saved),
+                    top_categories=top_categories,
                 ),
             }
             task.result = {
@@ -334,7 +371,7 @@ async def run_tracker_workflow(
 
         # --- Tool 3: library_recommend (可选) ---
         if use_library_recommend and mode in ("daily", "weekly", "recommend"):
-            papers, m3 = await tool_library_recommend(papers, lib, top_k=15)
+            papers, m3 = await tool_library_recommend(papers, lib, top_k=max_results)
             tools_used.append("library_recommend")
             await _log(logger, "call_tool:library_recommend", m3, "基于文献库个性化筛选")
 

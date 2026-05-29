@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session
 from app.models.entities import AgentTask, Subscription, TaskStatus, TrackerAutomation, TrackerAutomationRun
+from app.services.subscription_strategy import subscription_search_query
 from app.services.tracker_service import get_or_create_tracker_run, normalize_tracker_mode, run_tracker_workflow
 
 MAX_SLEEP_SECONDS = 2 * 60 * 60
@@ -70,20 +71,20 @@ async def ensure_default_automations(db: AsyncSession) -> None:
 
 def _limits_for_mode(sub: Subscription, mode: str) -> tuple[int, int]:
     if mode == "weekly":
-        return sub.weekly_fetch_limit or 40, sub.weekly_brief_limit or 12
-    return sub.daily_fetch_limit or 20, sub.daily_brief_limit or 5
+        return sub.weekly_fetch_limit or 15, sub.weekly_brief_limit or 4
+    return sub.daily_fetch_limit or 6, sub.daily_brief_limit or 2
 
 
 async def _run_for_subscription(db: AsyncSession, automation: TrackerAutomation, sub_id: int) -> dict:
     sub = await db.get(Subscription, sub_id)
-    if not sub:
+    if not sub or sub.deleted_at:
         return {"subscription_id": sub_id, "status": "failed", "error": "订阅不存在"}
 
     fetch_limit, brief_limit = _limits_for_mode(sub, automation.mode)
     run_kwargs = {
         "mode": automation.mode,
         "subscription_id": sub.id,
-        "keywords": sub.keywords,
+        "keywords": subscription_search_query(sub),
         "arxiv_category": sub.arxiv_category,
         "max_results": fetch_limit,
         "brief_limit": brief_limit,

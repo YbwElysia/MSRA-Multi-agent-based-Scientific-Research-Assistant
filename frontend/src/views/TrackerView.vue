@@ -11,7 +11,7 @@
           <el-option v-for="s in subs" :key="s.id" :label="s.name" :value="s.id" />
         </el-select>
         <el-button size="small" type="primary" :loading="isRunning(mode)" :disabled="!selectedSub" @click="run(mode)">
-          {{ runLabel }}
+          {{ runButtonLabel }}
         </el-button>
       </div>
     </header>
@@ -29,17 +29,24 @@
       <div class="sub-editor">
         <div class="section-head">
           <h2>新增订阅</h2>
-          <p>用关键词和 arXiv 分类定义一个持续跟踪的研究方向。</p>
+          <p>选择 arXiv 大领域并填写研究方向，后端会生成实际检索关键词。</p>
         </div>
         <el-form label-position="top" class="sub-form">
           <el-form-item label="名称">
             <el-input v-model="form.name" placeholder="大模型 Agent" size="small" />
           </el-form-item>
-          <el-form-item label="关键词（逗号分隔）">
-            <el-input v-model="form.keywords" placeholder="LLM, agent, RAG" size="small" />
+          <el-form-item label="arXiv 大领域">
+            <el-select v-model="form.arxiv_category" placeholder="请选择大领域" size="small" filterable>
+              <el-option v-for="item in arxivCategoryOptions" :key="item.value" :label="item.label" :value="item.value" />
+            </el-select>
           </el-form-item>
-          <el-form-item label="arXiv 分类（可选）">
-            <el-input v-model="form.arxiv_category" placeholder="cs.AI" size="small" />
+          <el-form-item label="研究方向 / 关键词">
+            <el-input
+              v-model="form.user_query"
+              type="textarea"
+              :rows="3"
+              placeholder="例如：面向代码生成的多智能体协作、RAG 评测、LLM agent planning"
+            />
           </el-form-item>
           <div class="tracking-settings">
             <div class="settings-title">跟踪参数</div>
@@ -58,7 +65,7 @@
               </el-form-item>
             </div>
           </div>
-          <el-button size="small" type="primary" :disabled="!form.name || !form.keywords" @click="createSub">
+          <el-button size="small" type="primary" :disabled="!form.name || !form.arxiv_category || !form.user_query" @click="createSub">
             保存订阅
           </el-button>
         </el-form>
@@ -67,12 +74,12 @@
       <div class="sub-directory">
         <div class="section-head">
           <h2>订阅列表</h2>
-          <p>按名称、关键词或 arXiv 分类查询订阅，并管理跟踪参数。</p>
+          <p>按名称、研究方向或 arXiv 大领域查询订阅，并管理跟踪参数。</p>
         </div>
         <div class="sub-toolbar">
           <el-input
             v-model="subQuery"
-            placeholder="搜索名称、关键词、arXiv 分类"
+            placeholder="搜索名称、研究方向、arXiv 大领域"
             clearable
             size="small"
             @keyup.enter="searchSubscriptions"
@@ -88,9 +95,11 @@
           @row-click="row => selectedSub = row.id"
         >
           <el-table-column prop="name" label="名称" min-width="130" />
-          <el-table-column prop="keywords" label="关键词" min-width="180" show-overflow-tooltip />
-          <el-table-column label="arXiv" width="90">
-            <template #default="{ row }">{{ row.arxiv_category || 'all' }}</template>
+          <el-table-column label="研究方向" min-width="190" show-overflow-tooltip>
+            <template #default="{ row }">{{ row.user_query || row.keywords }}</template>
+          </el-table-column>
+          <el-table-column label="arXiv" width="130">
+            <template #default="{ row }">{{ categoryLabel(row.arxiv_category, row.arxiv_category_label) }}</template>
           </el-table-column>
           <el-table-column label="日报" width="95">
             <template #default="{ row }">{{ subLimit(row, 'daily_fetch_limit') }}/{{ subLimit(row, 'daily_brief_limit') }}</template>
@@ -250,11 +259,16 @@
         <el-form-item label="名称">
           <el-input v-model="editForm.name" size="small" />
         </el-form-item>
-        <el-form-item label="关键词（逗号分隔）">
-          <el-input v-model="editForm.keywords" size="small" />
+        <el-form-item label="arXiv 大领域">
+          <el-select v-model="editForm.arxiv_category" placeholder="请选择大领域" size="small" filterable>
+            <el-option v-for="item in arxivCategoryOptions" :key="item.value" :label="item.label" :value="item.value" />
+          </el-select>
         </el-form-item>
-        <el-form-item label="arXiv 分类（可选）">
-          <el-input v-model="editForm.arxiv_category" size="small" />
+        <el-form-item label="研究方向 / 关键词">
+          <el-input v-model="editForm.user_query" type="textarea" :rows="3" />
+        </el-form-item>
+        <el-form-item label="当前生成检索词">
+          <el-input v-model="editForm.search_query" size="small" disabled />
         </el-form-item>
         <div class="tracking-settings">
           <div class="settings-title">跟踪参数</div>
@@ -276,7 +290,7 @@
       </el-form>
       <template #footer>
         <el-button size="small" @click="editVisible = false">取消</el-button>
-        <el-button size="small" type="primary" :disabled="!editForm.name || !editForm.keywords" @click="saveEditSub">
+        <el-button size="small" type="primary" :disabled="!editForm.name || !editForm.arxiv_category || !editForm.user_query" @click="saveEditSub">
           保存修改
         </el-button>
       </template>
@@ -286,7 +300,7 @@
       <div class="picker-toolbar">
         <el-input
           v-model="automationPickerQuery"
-          placeholder="搜索名称、关键词、arXiv 分类"
+          placeholder="搜索名称、研究方向、arXiv 大领域"
           clearable
           size="small"
           @keyup.enter="searchAutomationSubscriptions"
@@ -306,9 +320,11 @@
           </template>
         </el-table-column>
         <el-table-column prop="name" label="名称" min-width="130" />
-        <el-table-column prop="keywords" label="关键词" min-width="220" show-overflow-tooltip />
-        <el-table-column label="arXiv" width="90">
-          <template #default="{ row }">{{ row.arxiv_category || 'all' }}</template>
+        <el-table-column label="研究方向" min-width="220" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.user_query || row.keywords }}</template>
+        </el-table-column>
+        <el-table-column label="arXiv" width="130">
+          <template #default="{ row }">{{ categoryLabel(row.arxiv_category, row.arxiv_category_label) }}</template>
         </el-table-column>
       </el-table>
       <el-pagination
@@ -389,12 +405,30 @@ const automationPickerPageSize = ref(8)
 const automationPickerTotal = ref(0)
 const automationPickerItems = ref([])
 const defaultTrackingConfig = {
-  daily_fetch_limit: 20,
-  daily_brief_limit: 5,
-  weekly_fetch_limit: 40,
-  weekly_brief_limit: 12,
+  daily_fetch_limit: 6,
+  daily_brief_limit: 2,
+  weekly_fetch_limit: 15,
+  weekly_brief_limit: 4,
 }
-const emptySubForm = () => ({ name: '', keywords: '', arxiv_category: '', ...defaultTrackingConfig })
+const arxivCategoryOptions = [
+  { value: 'cs', label: '计算机科学 (Computer Science)' },
+  { value: 'econ', label: '经济学 (Economics)' },
+  { value: 'eess', label: '电气工程与系统科学 (Electrical Engineering and Systems Science)' },
+  { value: 'math', label: '数学 (Mathematics)' },
+  { value: 'physics', label: '物理 (Physics)' },
+  { value: 'q-bio', label: '定量生物学 (Quantitative Biology)' },
+  { value: 'q-fin', label: '定量金融 (Quantitative Finance)' },
+  { value: 'stat', label: '统计学 (Statistics)' },
+]
+const emptySubForm = () => ({
+  name: '',
+  user_query: '',
+  keywords: '',
+  search_query: '',
+  arxiv_category: '',
+  arxiv_category_label: '',
+  ...defaultTrackingConfig,
+})
 const form = ref(emptySubForm())
 const editVisible = ref(false)
 const editForm = ref({ id: null, is_active: true, ...emptySubForm() })
@@ -438,7 +472,7 @@ const pageTitle = computed(() => ({
   fetch: '仅采集',
 }[section.value]))
 const pageDesc = computed(() => ({
-  subscriptions: '维护研究方向、关键词和 arXiv 分类。',
+  subscriptions: '维护订阅名、arXiv 大领域、研究方向和生成检索策略。',
   daily: '同一订阅一天只生成一份日报，前 5 篇论文生成简报。',
   weekly: '围绕当前订阅汇总近期论文动态。',
   trends: '观察热点方向、主题分布和重点论文。',
@@ -450,6 +484,13 @@ const runLabel = computed(() => ({
   trends: '生成趋势分析',
   fetch_only: '开始采集',
 }[mode.value] || '运行'))
+const runButtonLabel = computed(() => {
+  const status = currentTaskState.value.status
+  if (status === 'pending') return '排队中'
+  if (status === 'running') return '运行中'
+  if (status === 'failed') return '重新运行'
+  return runLabel.value
+})
 const currentPeriodKey = computed(() => currentRunInfo.value?.period_key || '')
 const periodLabel = computed(() => (mode.value === 'weekly' ? '当前周' : '今天'))
 const displayDigest = computed(() => selectedHistory.value?.digest || currentRunInfo.value?.digest || null)
@@ -462,10 +503,24 @@ const historyChoices = computed(() => {
 })
 const activeTask = computed(() => selectedHistory.value?.task || currentRunInfo.value?.task || null)
 const activeRun = computed(() => selectedHistory.value?.run || currentRunInfo.value?.run || null)
-const statusText = computed(() => statusLabel(activeTask.value?.status || activeRun.value?.status || 'not_created'))
-const statusError = computed(() => activeTask.value?.error_message || '')
+const currentTaskState = computed(() => taskStateFor(mode.value, selectedSub.value))
+const visibleTaskState = computed(() => {
+  if (selectedHistory.value) {
+    const task = selectedHistory.value.task
+    const run = selectedHistory.value.run
+    return {
+      status: task?.status || run?.status || 'not_created',
+      taskId: task?.id || run?.task_id || null,
+      error: task?.error_message || '',
+      source: 'history',
+    }
+  }
+  return currentTaskState.value
+})
+const statusText = computed(() => statusLabel(visibleTaskState.value.status))
+const statusError = computed(() => visibleTaskState.value.error || '')
 const statusTone = computed(() => {
-  const status = activeTask.value?.status || activeRun.value?.status || 'not_created'
+  const status = visibleTaskState.value.status
   if (status === 'failed') return 'failed'
   if (status === 'running' || status === 'pending') return 'running'
   if (status === 'completed') return 'completed'
@@ -489,12 +544,45 @@ function runKey(runMode, subId = selectedSub.value) {
   return `${subId}:${runMode}`
 }
 
+function isTerminalStatus(status) {
+  return ['completed', 'failed'].includes(status)
+}
+
+function backendTaskStateFor(runMode, subId) {
+  if (!runMode || !subId || runMode !== mode.value || subId !== selectedSub.value) {
+    return null
+  }
+  const task = currentRunInfo.value?.task
+  const run = currentRunInfo.value?.run
+  if (!task && !run) return null
+  return {
+    status: task?.status || run?.status || 'not_created',
+    taskId: task?.id || run?.task_id || null,
+    error: task?.error_message || '',
+    source: 'backend',
+  }
+}
+
+function taskStateFor(runMode, subId = selectedSub.value) {
+  const local = runningTasks.value[runKey(runMode, subId)] || null
+  const backend = backendTaskStateFor(runMode, subId)
+  if (local && !local.taskId && !isTerminalStatus(local.status)) {
+    return { status: local.status, taskId: null, error: local.error || '', source: 'local' }
+  }
+  if (backend && backend.status !== 'not_created') {
+    if (local?.taskId && backend.taskId && local.taskId !== backend.taskId && !isTerminalStatus(local.status)) {
+      return { status: local.status, taskId: local.taskId, error: local.error || '', source: 'local' }
+    }
+    return backend
+  }
+  if (local) {
+    return { status: local.status, taskId: local.taskId || null, error: local.error || '', source: 'local' }
+  }
+  return { status: 'not_created', taskId: null, error: '', source: 'empty' }
+}
+
 function isRunning(runMode, subId = selectedSub.value) {
-  const status = runningTasks.value[runKey(runMode, subId)]?.status
-  const backendStatus = runMode === mode.value && subId === selectedSub.value
-    ? (currentRunInfo.value?.task?.status || currentRunInfo.value?.run?.status)
-    : null
-  return ['pending', 'running'].includes(status) || ['pending', 'running'].includes(backendStatus)
+  return ['pending', 'running'].includes(taskStateFor(runMode, subId).status)
 }
 
 function setRunningTask(subId, runMode, task) {
@@ -535,11 +623,18 @@ function subLimit(sub, key) {
   return sub?.[key] ?? defaultTrackingConfig[key]
 }
 
+function categoryLabel(value, fallback = '') {
+  if (fallback) return fallback
+  return arxivCategoryOptions.find(item => item.value === value)?.label || value || '-'
+}
+
 function normalizedSubPayload(source) {
+  const userQuery = (source.user_query || source.keywords || '').trim()
   const payload = {
-    name: source.name,
-    keywords: source.keywords,
-    arxiv_category: source.arxiv_category || null,
+    name: (source.name || '').trim(),
+    user_query: userQuery,
+    keywords: userQuery,
+    arxiv_category: source.arxiv_category,
     is_active: source.is_active ?? true,
     daily_fetch_limit: Number(source.daily_fetch_limit) || defaultTrackingConfig.daily_fetch_limit,
     daily_brief_limit: Number(source.daily_brief_limit) || 0,
@@ -555,8 +650,11 @@ function openEditSub(sub) {
   editForm.value = {
     id: sub.id,
     name: sub.name,
-    keywords: sub.keywords,
+    user_query: sub.user_query || sub.keywords || '',
+    keywords: sub.keywords || sub.user_query || '',
+    search_query: sub.search_query || '',
     arxiv_category: sub.arxiv_category || '',
+    arxiv_category_label: sub.arxiv_category_label || '',
     is_active: sub.is_active,
     daily_fetch_limit: subLimit(sub, 'daily_fetch_limit'),
     daily_brief_limit: subLimit(sub, 'daily_brief_limit'),
@@ -634,7 +732,10 @@ function shortAuthors(authors) {
 
 function formatTime(value) {
   if (!value) return ''
-  return new Date(value).toLocaleString()
+  const raw = String(value)
+  const hasTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/.test(raw)
+  const normalized = hasTimezone ? raw : `${raw.replace(' ', 'T')}Z`
+  return new Date(normalized).toLocaleString()
 }
 
 function formatApiError(e) {
@@ -744,17 +845,20 @@ async function saveAutomation(item) {
   }
 }
 
-async function loadRunContext() {
+async function loadRunContext(options = {}) {
   if (!selectedSub.value || !mode.value) {
     resetRunContext()
     return
   }
+  const preserve = Boolean(options.preserve)
   const requestId = ++runContextRequestSeq
   const requestSub = selectedSub.value
   const requestMode = mode.value
-  currentRunInfo.value = null
-  historyItems.value = []
-  selectedHistory.value = null
+  if (!preserve) {
+    currentRunInfo.value = null
+    historyItems.value = []
+    selectedHistory.value = null
+  }
   const params = { subscription_id: requestSub, mode: requestMode }
   const [current, history] = await Promise.all([
     api.get('/tracker/runs/current', { params }),
@@ -774,27 +878,30 @@ async function loadRunContext() {
   }
 }
 
-async function pollResults(taskId, runMode, subId, attempts = 40) {
+async function pollResults(taskId, runMode, subId, attempts = 120) {
   for (let i = 0; i < attempts; i++) {
     await new Promise(r => setTimeout(r, 3000))
     try {
       const { data: task } = await api.get(`/agents/tasks/${taskId}`)
       if (task.status === 'failed') {
         lastError.value = task.error_message || '任务失败'
+        setRunningTask(subId, runMode, { taskId, status: task.status, error: task.error_message || '' })
+        if (selectedSub.value === subId && mode.value === runMode) await loadRunContext({ preserve: true })
         clearRunningTask(subId, runMode)
-        if (selectedSub.value === subId) await load()
         return
       }
       if (task.status === 'completed') {
-        clearRunningTask(subId, runMode)
+        setRunningTask(subId, runMode, { taskId, status: task.status })
         selectedHistory.value = null
-        if (selectedSub.value === subId) await load()
+        if (selectedSub.value === subId && mode.value === runMode) await loadRunContext({ preserve: true })
+        clearRunningTask(subId, runMode)
         if (runMode !== 'fetch_only') setModeView(runMode, 'report')
         ElMessage.success(`${modeLabel(runMode)}已完成`)
         return
       }
       if (task.status === 'pending' || task.status === 'running') {
         setRunningTask(subId, runMode, { taskId, status: task.status })
+        if (selectedSub.value === subId && mode.value === runMode) await loadRunContext({ preserve: true })
       }
     } catch { /* ignore transient polling failures */ }
   }
@@ -803,8 +910,8 @@ async function pollResults(taskId, runMode, subId, attempts = 40) {
 }
 
 async function createSub() {
-  if (!form.value.name || !form.value.keywords) {
-    ElMessage.warning('请填写名称和关键词')
+  if (!form.value.name || !form.value.arxiv_category || !form.value.user_query) {
+    ElMessage.warning('请填写名称、arXiv 大领域和研究方向')
     return
   }
   lastError.value = ''
@@ -823,8 +930,8 @@ async function createSub() {
 }
 
 async function saveEditSub() {
-  if (!editForm.value.id || !editForm.value.name || !editForm.value.keywords) {
-    ElMessage.warning('请填写名称和关键词')
+  if (!editForm.value.id || !editForm.value.name || !editForm.value.arxiv_category || !editForm.value.user_query) {
+    ElMessage.warning('请填写名称、arXiv 大领域和研究方向')
     return
   }
   lastError.value = ''
@@ -885,7 +992,7 @@ async function run(runMode) {
     const reused = data.data?.reused
     setRunningTask(subId, runMode, {
       taskId: data.task_id,
-      status: status === 'completed' ? 'completed' : 'running',
+      status: status || 'pending',
       reused,
     })
 

@@ -13,12 +13,21 @@ TrackerAgent 工具集 — 对应 DailyArXiv / arXivDigest 等「采集 + LLM �
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.llm import get_chat_llm
 from app.services.arxiv_service import fetch_arxiv_papers
+
+
+POLITE_PREFIX_RE = re.compile(
+    r"^\s*(好的[，,。\s]*)?"
+    r"(这是|以下是|下面是|根据您提供的(?:\d+篇)?论文(?:信息)?[，,。\s]*(?:生成的)?|我为您生成的)"
+    r".*?(?=\n#|\n##|#|##)",
+    re.DOTALL,
+)
 
 
 def tool_arxiv_daily_fetch(
@@ -226,20 +235,53 @@ async def tool_digest_compose(
 ) -> tuple[str, dict]:
     """工具：digest_compose — 生成日报/周报/热点趋势 Markdown。"""
     llm = get_chat_llm(temperature=0.3)
+    material_limit = {"daily": 10, "weekly": 20, "trends": 20}.get(digest_type, 12)
+    abstract_limit = 420 if digest_type == "weekly" else 500
     briefs = "\n\n---\n\n".join(
-        f"### {p.get('title')}\n{p.get('brief_markdown') or p.get('abstract', '')[:500]}"
-        for p in papers[:12]
+        f"### {p.get('title')}\n{p.get('brief_markdown') or p.get('abstract', '')[:abstract_limit]}"
+        for p in papers[:material_limit]
     )
     type_hint = {
-        "daily": "今日前沿日报：概览、分主题要点、值得精读的一篇",
-        "weekly": "本周前沿周报：周趋势、主题演化、重点论文清单",
-        "trends": "热点趋势观察：关键词热度、新兴方向、与上周对比",
-    }.get(digest_type, "科研前沿摘要")
+        "daily": (
+            "今日前沿日报，目标 1200-1800 字。不要压缩原有概览、分主题要点和论文速览；"
+            "智能体栏目是追加内容。固定结构：# 今日前沿日报；## 今日概览（300-500 字）；"
+            "## 分主题要点（2-4 个主题，每个 180-300 字）；## 重点论文速览（3-5 篇，"
+            "每篇 100-160 字）；## 今日重点推荐（1 篇，说明为什么值得读、适合谁读）；"
+            "## 论文分工建议（先读/略读/适合复现/适合综述引用）；## 订阅目标偏差提醒"
+            "（高/中/低匹配度和依据）；## 可以继续追问的研究问题（3 个）。"
+        ),
+        "weekly": (
+            "本周前沿周报，目标 1800-2500 字。不要压缩原有周概览、主题演化和重点论文清单；"
+            "智能体栏目是追加内容。固定结构：# 本周前沿周报；## 本周概览（400-600 字）；"
+            "## 主题演化（3 个主题，每个 250-350 字）；## 重点论文清单（5-8 篇，"
+            "每篇 100-150 字）；## 本周必读 3 篇（每篇给理由）；## 论文分工建议；"
+            "## 订阅目标偏差提醒；## 下周值得继续关注的研究问题（3 个，每个 80-120 字）。"
+        ),
+        "trends": (
+            "热点趋势分析，目标 1500-2200 字。不要压缩原有趋势概览和趋势解释；"
+            "智能体栏目是追加内容。固定结构：# 趋势分析；## 趋势概览（300-500 字）；"
+            "## 趋势雷达（3 个方向，每个包含热度、相关论文、判断依据）；"
+            "## 机会 / 风险 / 观察指标（每个趋势都写）；## 证据强弱判断"
+            "（哪些结论有论文支持，哪些仍然证据不足）；## 论文分工建议；"
+            "## 可以继续追问的研究问题（3 个）。"
+        ),
+    }.get(digest_type, "科研前沿摘要，目标 1200 字以上。")
 
     resp = await llm.ainvoke(
         [
             SystemMessage(
-                content=f"你是 TrackerAgent 的 digest_compose 工具。生成{type_hint}，Markdown 格式，中文。"
+                content=(
+                    f"你是 TrackerAgent 的 digest_compose 工具。生成{type_hint}，Markdown 格式，中文。"
+                    "直接输出 Markdown 正文，第一行必须是一级标题。"
+                    "不要输出“好的”“以下是”“根据您提供的论文”“我为您生成了”等客套开场白。"
+                    "不要解释你在做什么。"
+                    "语气像研究助理，直接给判断，不要写空泛套话。"
+                    "新增智能体栏目必须作为加法追加，不能用它们替代或压缩正文分析。"
+                    "若论文材料较少，也要说明证据不足，并尽量保持结构完整。"
+                    "如果论文数量不足，也要基于已有论文给出保守结论。"
+                    "不要自行生成、编造或展示生成时间、当前日期、当前时刻；"
+                    "时间由系统界面使用数据库记录统一展示。"
+                )
             ),
             HumanMessage(
                 content=(
@@ -249,6 +291,6 @@ async def tool_digest_compose(
             ),
         ]
     )
-    content = resp.content or ""
+    content = POLITE_PREFIX_RE.sub("", resp.content or "").strip()
     meta = {"tool": "digest_compose", "digest_type": digest_type, "paper_count": len(papers)}
     return content, meta

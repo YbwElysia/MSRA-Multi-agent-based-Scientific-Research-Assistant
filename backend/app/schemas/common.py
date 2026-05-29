@@ -1,14 +1,14 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class SubscriptionTrackingConfig(BaseModel):
-    daily_fetch_limit: int = Field(default=20, ge=1, le=100)
-    daily_brief_limit: int = Field(default=5, ge=0, le=100)
-    weekly_fetch_limit: int = Field(default=40, ge=1, le=200)
-    weekly_brief_limit: int = Field(default=12, ge=0, le=200)
+    daily_fetch_limit: int = Field(default=6, ge=1, le=100)
+    daily_brief_limit: int = Field(default=2, ge=0, le=100)
+    weekly_fetch_limit: int = Field(default=15, ge=1, le=200)
+    weekly_brief_limit: int = Field(default=4, ge=0, le=200)
 
     @model_validator(mode="after")
     def brief_limits_must_fit_fetch_limits(self):
@@ -68,16 +68,34 @@ class PaperCategoryUpdate(BaseModel):
     category: str = Field(default="未分类", max_length=64)
 
 
-class SubscriptionCreate(SubscriptionTrackingConfig):
+class SubscriptionPayload(SubscriptionTrackingConfig):
     name: str
-    keywords: str = Field(..., description="逗号分隔关键词")
-    arxiv_category: str | None = None
+    user_query: str | None = Field(default=None, description="用户输入的研究方向或关键词")
+    keywords: str | None = Field(default=None, description="兼容旧字段，等同于 user_query")
+    arxiv_category: str = Field(..., description="arXiv 大领域 archive")
+
+    @field_validator("name", "arxiv_category")
+    @classmethod
+    def required_text(cls, value: str):
+        if not value or not value.strip():
+            raise ValueError("必填字段不能为空")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def user_query_required(self):
+        query = (self.user_query or self.keywords or "").strip()
+        if not query:
+            raise ValueError("研究方向不能为空")
+        self.user_query = query
+        self.keywords = query
+        return self
 
 
-class SubscriptionUpdate(SubscriptionTrackingConfig):
-    name: str
-    keywords: str = Field(..., description="逗号分隔关键词")
-    arxiv_category: str | None = None
+class SubscriptionCreate(SubscriptionPayload):
+    pass
+
+
+class SubscriptionUpdate(SubscriptionPayload):
     is_active: bool = True
 
 
@@ -85,12 +103,17 @@ class SubscriptionOut(BaseModel):
     id: int
     name: str
     keywords: str
+    user_query: str | None = None
+    search_query: str | None = None
+    query_strategy: dict | None = None
     arxiv_category: str | None
+    arxiv_category_label: str | None = None
     is_active: bool
-    daily_fetch_limit: int = 20
-    daily_brief_limit: int = 5
-    weekly_fetch_limit: int = 40
-    weekly_brief_limit: int = 12
+    deleted_at: datetime | None = None
+    daily_fetch_limit: int = 6
+    daily_brief_limit: int = 2
+    weekly_fetch_limit: int = 15
+    weekly_brief_limit: int = 4
 
     model_config = {"from_attributes": True}
 
