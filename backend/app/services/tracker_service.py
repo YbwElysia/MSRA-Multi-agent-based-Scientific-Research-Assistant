@@ -248,6 +248,52 @@ async def _save_tracked(
     return saved
 
 
+async def _recent_tracked_paper_dicts(
+    db: AsyncSession,
+    subscription_id: int | None,
+    *,
+    limit: int,
+) -> list[dict]:
+    if not subscription_id:
+        return []
+    result = await db.execute(
+        select(TrackedPaper)
+        .where(TrackedPaper.subscription_id == subscription_id)
+        .order_by(TrackedPaper.created_at.desc())
+        .limit(limit)
+    )
+    return [
+        {
+            "arxiv_id": paper.arxiv_id,
+            "title": paper.title,
+            "authors": paper.authors,
+            "abstract": paper.abstract,
+            "published": paper.published,
+            "categories": paper.categories or [],
+            "topic_tags": paper.topic_tags or [],
+            "relevance_score": paper.relevance_score,
+            "brief_markdown": paper.brief_markdown,
+            "pdf_url": paper.pdf_url,
+        }
+        for paper in result.scalars().all()
+    ]
+
+
+def _merge_papers_by_arxiv_id(*groups: list[dict], limit: int | None = None) -> list[dict]:
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for group in groups:
+        for paper in group:
+            arxiv_id = paper.get("arxiv_id")
+            if not arxiv_id or arxiv_id in seen:
+                continue
+            seen.add(arxiv_id)
+            merged.append(paper)
+            if limit and len(merged) >= limit:
+                return merged
+    return merged
+
+
 async def _history_context(
     db: AsyncSession,
     subscription_id: int | None,
@@ -396,7 +442,18 @@ async def run_tracker_workflow(
         tools_used.append("arxiv_daily_fetch")
 
         # --- Tool 2: papers_dedupe ---
-        papers, m2 = tool_papers_dedupe(papers, seen, lib_arxiv)
+        dedupe_seen = seen if mode in ("daily", "fetch_only", "recommend") else set()
+        papers, m2 = tool_papers_dedupe(papers, dedupe_seen, lib_arxiv)
+        if mode in ("weekly", "trends"):
+            history_limit = max(max_results, MIN_REPORT_PAPERS_BY_MODE.get(mode, 8) * 2)
+            history_papers = await _recent_tracked_paper_dicts(db, subscription_id, limit=history_limit)
+            papers = _merge_papers_by_arxiv_id(papers, history_papers, limit=max_results)
+            m2 = {
+                **m2,
+                "subscription_seen_filter": False,
+                "merged_recent_tracked": len(history_papers),
+                "after_merge": len(papers),
+            }
         deduped_count = len(papers)
         await _log(logger, "call_tool:papers_dedupe", m2)
         tools_used.append("papers_dedupe")
@@ -511,10 +568,15 @@ async def run_tracker_workflow(
                 tools_used.append("paper_brief_generate")
 
         # 持久化跟踪记录
-        saved = await _save_tracked(db, subscription_id, papers)
-        new_seen = list(seen | {p["arxiv_id"] for p in papers})
-        if sub:
-            sub.seen_arxiv_ids = new_seen
+        existing_tracked_ids = {
+            paper["arxiv_id"]
+            for paper in await _recent_tracked_paper_dicts(db, subscription_id, limit=300)
+            if paper.get("arxiv_id")
+        }
+        papers_to_save = [p for p in papers if p.get("arxiv_id") and p["arxiv_id"] not in existing_tracked_ids]
+        saved = await _save_tracked(db, subscription_id, papers_to_save)
+        if sub and mode in ("daily", "fetch_only", "recommend"):
+            sub.seen_arxiv_ids = list(seen | {p["arxiv_id"] for p in papers if p.get("arxiv_id")})
 
         digest_type = digest_type_for_mode(mode)
 
