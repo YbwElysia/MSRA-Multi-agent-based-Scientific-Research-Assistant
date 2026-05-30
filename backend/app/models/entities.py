@@ -31,6 +31,7 @@ class Paper(Base):
     category: Mapped[str] = mapped_column(String(64), default="未分类")
     file_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     parsed_markdown: Mapped[str | None] = mapped_column(Text, nullable=True)
+    user_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     parse_status: Mapped[str] = mapped_column(String(32), default="pending")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

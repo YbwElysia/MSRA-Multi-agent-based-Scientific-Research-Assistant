@@ -47,10 +47,15 @@ class PaperOut(BaseModel):
 
 class PaperDetail(PaperOut):
     parsed_markdown: str | None = None
+    user_notes: str | None = None
 
 
 class PaperCategoryUpdate(BaseModel):
     category: str = Field(default="未分类", max_length=64)
+
+
+class PaperNotesUpdate(BaseModel):
+    user_notes: str = ""
 
 
 class SubscriptionCreate(BaseModel):

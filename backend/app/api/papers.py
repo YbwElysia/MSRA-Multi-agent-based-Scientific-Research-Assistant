@@ -11,7 +11,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.paths import get_data_dir
 from app.models.entities import AgentTask, AgentTrace, Artifact, Paper, PaperSource
-from app.schemas.common import MessageResponse, PaperCategoryUpdate, PaperDetail, PaperOut
+from app.schemas.common import MessageResponse, PaperCategoryUpdate, PaperDetail, PaperNotesUpdate, PaperOut
 from app.services.arxiv_service import fetch_arxiv_papers
 from app.services.background import parse_paper_pdf_task
 from app.services.task_cancellation import cancel_pipeline_for_paper
@@ -65,6 +65,21 @@ async def update_paper_category(
     if not paper:
         raise HTTPException(404, "论文不存在")
     paper.category = body.category.strip() or "未分类"
+    await db.commit()
+    await db.refresh(paper)
+    return paper
+
+
+@router.patch("/{paper_id}/notes", response_model=PaperDetail)
+async def update_paper_notes(
+    paper_id: int,
+    body: PaperNotesUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    paper = await db.get(Paper, paper_id)
+    if not paper:
+        raise HTTPException(404, "论文不存在")
+    paper.user_notes = body.user_notes
     await db.commit()
     await db.refresh(paper)
     return paper

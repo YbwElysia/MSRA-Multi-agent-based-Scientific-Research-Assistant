@@ -21,6 +21,7 @@
       <div class="view-toggle">
         <button :class="['vt-btn', { active: viewMode === 'pdf' }]" @click="viewMode = 'pdf'">PDF</button>
         <button :class="['vt-btn', { active: viewMode === 'text' }]" @click="viewMode = 'text'">文本</button>
+        <button :class="['vt-btn', { active: viewMode === 'notes' }]" @click="viewMode = 'notes'">笔记</button>
       </div>
       <!-- 快捷处理 -->
       <el-button size="small" :loading="isProcessRunning(processCards[0])"
@@ -38,7 +39,7 @@
 
     <!-- ── 分栏主体 ── -->
     <div class="reader-body" :class="{ resizing: isResizing }" :style="readerBodyStyle">
-      <!-- ── 左侧：PDF / 文本 ── -->
+      <!-- ── 左侧：PDF / 文本 / 笔记（可编辑）── -->
       <div class="reader-left">
         <!-- PDF 视图 -->
         <iframe
@@ -48,9 +49,9 @@
           title="论文原文"
         />
 
-        <!-- ybw [2026-05-23]: 文本视图，支持划选文字自动填入提问框 -->
+        <!-- 文本视图，支持划选文字自动填入提问框 -->
         <div
-          v-else
+          v-else-if="viewMode === 'text'"
           class="text-view"
           @mouseup="onTextSelect"
         >
@@ -61,10 +62,39 @@
           <el-empty v-else description="论文尚未解析完成，请等待或重新上传 PDF" />
         </div>
 
+        <!-- 笔记视图（Zotero 式可编辑批注，Markdown 纯文本）-->
+        <div v-else class="notes-panel">
+          <div class="notes-toolbar">
+            <span class="notes-status">{{ notesSaveLabel }}</span>
+            <button
+              v-if="selectedText"
+              type="button"
+              class="notes-action-btn"
+              @click="appendSelectionToNotes"
+            >
+              插入划线到笔记
+            </button>
+            <button type="button" class="notes-action-btn" :disabled="notesSaving" @click="saveNotesNow">
+              保存
+            </button>
+          </div>
+          <textarea
+            v-model="notesDraft"
+            class="notes-editor"
+            placeholder="在此记录阅读批注、摘要、待办…支持 Markdown 语法。内容会自动保存。"
+            @input="scheduleNotesSave"
+            @blur="saveNotesNow"
+          />
+        </div>
+
         <!-- 提示 -->
         <div v-if="viewMode === 'text'" class="view-hint">
           <el-icon :size="12"><Select /></el-icon>
-          选中文字可自动填入右侧提问框
+          选中文字可填入右侧提问框，或切换到「笔记」后插入批注
+        </div>
+        <div v-else-if="viewMode === 'notes'" class="view-hint">
+          <el-icon :size="12"><EditPen /></el-icon>
+          笔记随输入自动保存，仅保存在本机
         </div>
       </div>
 
@@ -190,10 +220,10 @@
 
 <script setup>
 // ybw [2026-05-23]: 重写脚本，新增分栏阅读器逻辑（视图切换、文字划选）
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowLeft, ChatDotRound, Document, Loading, Promotion, Select } from '@element-plus/icons-vue'
+import { ArrowLeft, ChatDotRound, Document, EditPen, Loading, Promotion, Select } from '@element-plus/icons-vue'
 import { marked } from 'marked'
 import api from '../api/client'
 
@@ -210,8 +240,13 @@ const lastTaskId = ref(null)
 const processingKey = ref('')
 const selectedProcessKey = ref('understand')
 const runningTask = ref(null)
-const viewMode = ref('pdf')   // 'pdf' | 'text'
+const viewMode = ref('pdf')   // 'pdf' | 'text' | 'notes'
 const selectedText = ref('')  // 划线文字
+const notesDraft = ref('')
+const notesSaving = ref(false)
+const notesDirty = ref(false)
+const notesSavedAt = ref(null)
+let notesSaveTimer = null
 const rightPanelWidth = ref(Number(localStorage.getItem('readerRightWidth')) || 360)
 const qaSectionHeight = ref(Number(localStorage.getItem('readerQaHeight')) || 360)
 const isResizing = ref(false)
@@ -247,7 +282,14 @@ const qaHistory = computed(() => artifacts.value
   .filter(a => a.artifact_type === 'qa')
   .sort((a, b) => new Date(a.created_at || 0) - new Date(b.created_at || 0)))
 
-// ybw [2026-05-23]: 划线文字处理 — mouseup 时读取 window.getSelection()，自动填入问题
+const notesSaveLabel = computed(() => {
+  if (notesSaving.value) return '保存中…'
+  if (notesDirty.value) return '未保存'
+  if (notesSavedAt.value) return '已保存'
+  return '笔记'
+})
+
+// 划线文字处理 — mouseup 时读取 window.getSelection()，自动填入问题
 function onTextSelect() {
   const sel = window.getSelection()
   const text = sel?.toString().trim()
@@ -255,6 +297,49 @@ function onTextSelect() {
     selectedText.value = text
     question.value = `请解释以下内容：${text.slice(0, 100)}${text.length > 100 ? '…' : ''}`
   }
+}
+
+function syncNotesFromPaper() {
+  notesDraft.value = paper.value?.user_notes || ''
+  notesDirty.value = false
+}
+
+function scheduleNotesSave() {
+  notesDirty.value = true
+  if (notesSaveTimer) clearTimeout(notesSaveTimer)
+  notesSaveTimer = setTimeout(saveNotesNow, 800)
+}
+
+async function saveNotesNow() {
+  if (notesSaveTimer) {
+    clearTimeout(notesSaveTimer)
+    notesSaveTimer = null
+  }
+  if (!paperId.value || notesSaving.value) return
+  const content = notesDraft.value
+  if (!notesDirty.value && content === (paper.value?.user_notes || '')) return
+
+  notesSaving.value = true
+  try {
+    const { data } = await api.patch(`/papers/${paperId.value}/notes`, { user_notes: content })
+    paper.value = { ...paper.value, ...data }
+    notesDirty.value = false
+    notesSavedAt.value = Date.now()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || e?.message || '笔记保存失败')
+  } finally {
+    notesSaving.value = false
+  }
+}
+
+function appendSelectionToNotes() {
+  const text = selectedText.value?.trim()
+  if (!text) return
+  const block = `> ${text.split('\n').join('\n> ')}\n\n`
+  notesDraft.value = notesDraft.value ? `${notesDraft.value.trimEnd()}\n\n${block}` : block
+  notesDirty.value = true
+  scheduleNotesSave()
+  ElMessage.success('已插入到笔记')
 }
 
 function hasArtifact(item) { return Boolean(latestArtifactFor(item)) }
@@ -376,6 +461,7 @@ async function load() {
       api.get(`/agents/papers/${paperId.value}/running`),
     ])
     paper.value = p.data
+    syncNotesFromPaper()
     artifacts.value = a.data
     runningTask.value = task.data.task_id ? task.data : null
     if (runningTask.value) startPolling()
@@ -450,11 +536,18 @@ function dlPpt() {
   window.open(`${api.defaults.baseURL}/artifacts/download/pptx/${paperId.value}`, '_blank')
 }
 
+watch(paperId, async () => {
+  if (notesDirty.value) await saveNotesNow()
+  load()
+})
+
 onMounted(load)
 onUnmounted(() => {
   stopPolling()
   stopResize()
   stopSectionResize()
+  if (notesSaveTimer) clearTimeout(notesSaveTimer)
+  if (notesDirty.value) saveNotesNow()
 })
 </script>
 
@@ -556,6 +649,57 @@ onUnmounted(() => {
   background: var(--bg-secondary);
   border-top: 1px solid var(--border-light);
 }
+
+.notes-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.notes-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-light);
+  background: var(--bg-secondary);
+}
+.notes-status {
+  flex: 1;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.notes-action-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #333;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.notes-action-btn:hover:not(:disabled) { background: #f0f0f0; }
+.notes-action-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.notes-editor {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+  resize: none;
+  padding: 16px 20px;
+  font-size: 14px;
+  line-height: 1.75;
+  font-family: ui-monospace, 'Cascadia Code', 'Segoe UI', sans-serif;
+  color: var(--text);
+  background: var(--surface);
+  outline: none;
+}
+.notes-editor::placeholder { color: var(--muted); }
 
 /* ── 右侧：问答 + 结果 ── */
 .reader-resizer {
