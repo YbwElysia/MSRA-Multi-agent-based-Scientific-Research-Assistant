@@ -2,11 +2,11 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session, get_db
-from app.models.entities import AgentTask, Digest, TrackedPaper, TrackerRun
+from app.models.entities import AgentTask, Digest, Subscription, TrackedPaper, TrackerRun
 from app.schemas.common import MessageResponse
 from app.services.tracker_service import (
     current_tracker_period,
@@ -85,6 +85,10 @@ def _run_out(run: TrackerRun | None) -> dict | None:
         "task_id": run.task_id,
         "digest_id": run.digest_id,
         "subscription_id": run.subscription_id,
+        "error_message": run.error_message,
+        "trigger_type": run.trigger_type or "manual",
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
         "created_at": run.created_at,
         "updated_at": run.updated_at,
     }
@@ -176,11 +180,74 @@ def _run_summary(task: AgentTask | None, papers: list[dict]) -> dict:
     }
 
 
+def _run_summary_from_task(task: AgentTask | None) -> dict:
+    result = task.result if task and isinstance(task.result, dict) else {}
+    summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+    return {
+        "fetched_count": result.get("fetched_count", summary.get("fetched_count")),
+        "deduped_count": result.get("deduped_count", summary.get("deduped_count")),
+        "duplicate_count": result.get("duplicate_count", summary.get("duplicate_count")),
+        "tracked_count": result.get("tracked_count", summary.get("tracked_count")),
+        "message": result.get("message", summary.get("message")),
+        "partial": result.get("partial", summary.get("partial")),
+        "partial_reason": result.get("partial_reason", summary.get("partial_reason")),
+        "arxiv_fetch": result.get("arxiv_fetch", summary.get("arxiv_fetch")),
+    }
+
+
+def _mode_label(mode: str) -> str:
+    return {
+        "daily": "日报",
+        "weekly": "周报",
+        "trends": "趋势分析",
+        "fetch_only": "仅采集",
+        "recommend": "推荐",
+    }.get(mode, mode)
+
+
+def _status_label(status: str) -> str:
+    return {
+        "pending": "排队中",
+        "running": "运行中",
+        "completed": "已完成",
+        "failed": "失败",
+    }.get(status, status)
+
+
+def _record_out(run: TrackerRun, task: AgentTask | None, sub: Subscription | None) -> dict:
+    status = task.status.value if task else run.status.value
+    payload = run.input_payload or (task.input_payload if task else {}) or {}
+    error_message = run.error_message or (task.error_message if task else None)
+    return {
+        "id": run.id,
+        "task_id": task.id if task else run.task_id,
+        "mode": run.mode,
+        "mode_label": _mode_label(run.mode),
+        "status": status,
+        "status_label": _status_label(status),
+        "subscription_id": run.subscription_id,
+        "subscription_name": sub.name if sub else None,
+        "topic_key": run.topic_key,
+        "run_date": run.run_date,
+        "period_key": run.period_key or run.run_date.isoformat(),
+        "trigger_type": run.trigger_type or payload.get("trigger_type") or "manual",
+        "submitted_at": run.created_at,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+        "updated_at": run.updated_at,
+        "digest_id": run.digest_id,
+        "input_payload": payload,
+        "summary": _run_summary_from_task(task),
+        "error_message": error_message,
+    }
+
+
 async def _run_detail(db: AsyncSession, run: TrackerRun | None) -> dict:
     if not run:
-        return {"run": None, "task": None, "digest": None, "papers": [], "summary": {}}
+        return {"run": None, "task": None, "digest": None, "papers": [], "summary": {}, "record": None}
     task = await db.get(AgentTask, run.task_id) if run.task_id else None
     digest = await db.get(Digest, run.digest_id) if run.digest_id else None
+    sub = await db.get(Subscription, run.subscription_id) if run.subscription_id else None
     papers = await _papers_for_run(db, run, task, digest)
     return {
         "run": _run_out(run),
@@ -188,6 +255,7 @@ async def _run_detail(db: AsyncSession, run: TrackerRun | None) -> dict:
         "digest": _digest_out(digest),
         "papers": papers,
         "summary": _run_summary(task, papers),
+        "record": _record_out(run, task, sub),
     }
 
 
@@ -201,6 +269,65 @@ async def _run_bg(task_id: int, payload: dict) -> None:
 @router.get("/feed", response_model=list[TrackedPaperOut])
 async def get_feed(subscription_id: int | None = None, db: AsyncSession = Depends(get_db)):
     return await list_tracked_feed(db, subscription_id)
+
+
+@router.get("/runs")
+async def list_tracker_runs(
+    page: int = 1,
+    page_size: int = 20,
+    mode: str | None = None,
+    status: str | None = None,
+    subscription_id: int | None = None,
+    trigger_type: str | None = None,
+    keyword: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    current_page = max(1, page)
+    current_page_size = max(1, min(page_size, 100))
+    filters = []
+    if mode:
+        filters.append(TrackerRun.mode == normalize_tracker_mode(mode))
+    if status:
+        filters.append(TrackerRun.status == status)
+    if subscription_id:
+        filters.append(TrackerRun.subscription_id == subscription_id)
+    if trigger_type:
+        filters.append(TrackerRun.trigger_type == trigger_type)
+    if keyword:
+        pattern = f"%{keyword.strip()}%"
+        filters.append(
+            or_(
+                TrackerRun.topic_key.like(pattern),
+                Subscription.name.like(pattern),
+                Subscription.user_query.like(pattern),
+                Subscription.search_query.like(pattern),
+            )
+        )
+
+    base = (
+        select(TrackerRun, AgentTask, Subscription)
+        .outerjoin(AgentTask, TrackerRun.task_id == AgentTask.id)
+        .outerjoin(Subscription, TrackerRun.subscription_id == Subscription.id)
+        .where(*filters)
+    )
+    total_result = await db.execute(
+        select(func.count())
+        .select_from(TrackerRun)
+        .outerjoin(Subscription, TrackerRun.subscription_id == Subscription.id)
+        .where(*filters)
+    )
+    total = total_result.scalar_one()
+    result = await db.execute(
+        base.order_by(TrackerRun.created_at.desc())
+        .offset((current_page - 1) * current_page_size)
+        .limit(current_page_size)
+    )
+    return {
+        "items": [_record_out(run, task, sub) for run, task, sub in result.all()],
+        "total": total,
+        "page": current_page,
+        "page_size": current_page_size,
+    }
 
 
 @router.get("/runs/current")
@@ -259,6 +386,14 @@ async def get_run_history(
     for run in result.scalars().all():
         items.append(await _run_detail(db, run))
     return items
+
+
+@router.get("/runs/{run_id}")
+async def get_tracker_run_detail(run_id: int, db: AsyncSession = Depends(get_db)):
+    run = await db.get(TrackerRun, run_id)
+    if not run:
+        raise HTTPException(404, "任务记录不存在")
+    return await _run_detail(db, run)
 
 
 @router.post("/run", response_model=MessageResponse)

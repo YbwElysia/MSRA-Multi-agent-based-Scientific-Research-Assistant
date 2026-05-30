@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class SubscriptionTrackingConfig(BaseModel):
-    daily_fetch_limit: int = Field(default=6, ge=1, le=100)
+    daily_fetch_limit: int = Field(default=5, ge=1, le=100)
     daily_brief_limit: int = Field(default=2, ge=0, le=100)
     weekly_fetch_limit: int = Field(default=15, ge=1, le=200)
     weekly_brief_limit: int = Field(default=4, ge=0, le=200)
@@ -110,7 +110,7 @@ class SubscriptionOut(BaseModel):
     arxiv_category_label: str | None = None
     is_active: bool
     deleted_at: datetime | None = None
-    daily_fetch_limit: int = 6
+    daily_fetch_limit: int = 5
     daily_brief_limit: int = 2
     weekly_fetch_limit: int = 15
     weekly_brief_limit: int = 4

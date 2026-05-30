@@ -3,14 +3,17 @@
 import time
 import xml.etree.ElementTree as ET
 from http.client import IncompleteRead
+from math import ceil
 from threading import Lock
 from urllib.error import URLError
 
 import arxiv
 import httpx
 
-MIN_ARXIV_INTERVAL_SECONDS = 45
+MIN_ARXIV_INTERVAL_SECONDS = 10
 TRANSIENT_RETRY_DELAY_SECONDS = 2
+ARXIV_BATCH_SIZE = 5
+ARXIV_MAX_BATCHES = 3
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 ARXIV_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
@@ -24,7 +27,7 @@ def format_arxiv_query(keywords: str) -> str:
     raw = (keywords or "").strip()
     if raw.lower().startswith("id:"):
         return raw
-    parts = [k.strip() for k in keywords.replace("，", ",").split(",") if k.strip()]
+    parts = [k.strip() for k in raw.replace("，", ",").split(",") if k.strip()]
     if not parts:
         return "all"
     return " ".join(parts)
@@ -74,6 +77,7 @@ def _paper_from_atom_entry(entry: ET.Element) -> dict:
     arxiv_id = entry_id.split("/")[-1]
     if "arxiv.org/abs/" in entry_id:
         arxiv_id = entry_id.split("/abs/")[-1]
+
     pdf_url = ""
     for link in entry.findall("atom:link", ATOM_NS):
         if link.attrib.get("title") == "pdf" or link.attrib.get("type") == "application/pdf":
@@ -81,6 +85,7 @@ def _paper_from_atom_entry(entry: ET.Element) -> dict:
             break
     if not pdf_url and arxiv_id:
         pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
+
     authors = [
         (author.findtext("atom:name", default="", namespaces=ATOM_NS) or "").strip()
         for author in entry.findall("atom:author", ATOM_NS)
@@ -97,10 +102,16 @@ def _paper_from_atom_entry(entry: ET.Element) -> dict:
     }
 
 
-def _fetch_with_httpx(search_query: str, max_results: int, enforce_interval: bool = True) -> list[dict]:
+def _fetch_with_httpx(
+    search_query: str,
+    max_results: int,
+    *,
+    start: int = 0,
+    enforce_interval: bool = True,
+) -> list[dict]:
     _wait_for_global_rate_limit(enforce_interval=enforce_interval)
     params = {
-        "start": 0,
+        "start": start,
         "max_results": max_results,
         "sortBy": "submittedDate",
         "sortOrder": "descending",
@@ -113,11 +124,7 @@ def _fetch_with_httpx(search_query: str, max_results: int, enforce_interval: boo
     try:
         with httpx.Client(
             timeout=ARXIV_TIMEOUT,
-            headers={
-                "User-Agent": "research-paper-assistant/0.1",
-                "Accept-Encoding": "identity",
-                "Connection": "close",
-            },
+            headers={"User-Agent": "research-paper-assistant/0.1"},
         ) as client:
             response = client.get(ARXIV_API_URL, params=params)
             if response.status_code == 429:
@@ -156,34 +163,134 @@ def _fetch_with_arxiv_package_legacy(search: arxiv.Search, max_results: int, enf
         _mark_arxiv_request_finished()
 
 
-def fetch_arxiv_papers(query: str, max_results: int = 10, category: str | None = None) -> list[dict]:
-    q = format_arxiv_query(query) if query.strip() else "all"
+def _fetch_batch_with_fallback(term: str, limit: int, start: int, enforce_interval: bool) -> tuple[list[dict], str | None]:
+    """Fetch one batch. On transient read errors, retry with 3 papers, then 1 paper."""
+    try:
+        return _fetch_with_httpx(term, limit, start=start, enforce_interval=enforce_interval), None
+    except Exception as exc:
+        if _is_arxiv_rate_limit_error(exc):
+            raise RuntimeError("arXiv 请求频繁（HTTP 429），这不是连接中断快速重试") from exc
+        if not _is_transient_arxiv_read_error(exc):
+            raise
 
+        time.sleep(TRANSIENT_RETRY_DELAY_SECONDS)
+        retry_limit = min(limit, 3)
+        try:
+            return _fetch_with_httpx(term, retry_limit, start=start, enforce_interval=False), (
+                "连接中断后已用 3 篇小批量重试成功"
+            )
+        except Exception as retry_error:
+            if _is_arxiv_rate_limit_error(retry_error):
+                raise RuntimeError("arXiv 请求频繁（HTTP 429），这不是连接中断快速重试") from retry_error
+            if not _is_transient_arxiv_read_error(retry_error) or retry_limit <= 1:
+                raise
+
+            try:
+                return _fetch_with_httpx(term, 1, start=start, enforce_interval=False), (
+                    "连接中断，3 篇重试失败后已降级到 1 篇"
+                )
+            except Exception as final_retry_error:
+                if _is_arxiv_rate_limit_error(final_retry_error):
+                    raise RuntimeError("arXiv 请求频繁（HTTP 429），这不是连接中断快速重试") from final_retry_error
+                raise RuntimeError(
+                    f"arXiv 连接中断，3 篇和 1 篇降级重试仍失败: {final_retry_error}"
+                ) from final_retry_error
+
+
+def fetch_arxiv_papers_with_meta(query: str, max_results: int = 10, category: str | None = None) -> tuple[list[dict], dict]:
+    """Fetch arXiv papers in stable 5-item batches and return execution metadata."""
     max_results = max(1, min(max_results, 50))
-    search = arxiv.Search(
-        query=q,
-        max_results=max_results,
-        sort_by=arxiv.SortCriterion.SubmittedDate,
-    )
+    term = format_arxiv_query(query)
+    is_id_query = term.lower().startswith("id:")
+    batch_size = max_results if is_id_query else ARXIV_BATCH_SIZE
+    max_batches = 1 if is_id_query else min(ARXIV_MAX_BATCHES, ceil(max_results / ARXIV_BATCH_SIZE))
 
+    papers: list[dict] = []
+    seen_ids: set[str] = set()
+    errors: list[str] = []
+    batches_attempted = 0
+    batches_succeeded = 0
+    fallback_notes: list[str] = []
+    stopped_reason = ""
+
+    for index in range(max_batches):
+        if len(papers) >= max_results:
+            break
+        start = 0 if is_id_query else index * ARXIV_BATCH_SIZE
+        limit = min(batch_size, max_results - len(papers))
+        enforce_interval = index > 0
+        batches_attempted += 1
+        try:
+            batch, fallback_note = _fetch_batch_with_fallback(term, limit, start, enforce_interval)
+            if fallback_note:
+                fallback_notes.append(f"第 {index + 1} 批：{fallback_note}")
+            # Rollback path:
+            # search = arxiv.Search(query=term, max_results=limit, sort_by=arxiv.SortCriterion.SubmittedDate)
+            # batch = _fetch_with_arxiv_package_legacy(search, limit, enforce_interval=enforce_interval)
+        except Exception as exc:
+            stopped_reason = f"第 {index + 1} 批 arXiv 拉取失败: {exc}"
+            errors.append(stopped_reason)
+            if papers and _is_arxiv_rate_limit_error(exc):
+                break
+            continue
+
+        batches_succeeded += 1
+        for paper in batch:
+            arxiv_id = paper.get("arxiv_id")
+            if not arxiv_id or arxiv_id in seen_ids:
+                continue
+            seen_ids.add(arxiv_id)
+            papers.append(paper)
+            if len(papers) >= max_results:
+                break
+
+    if papers:
+        partial_reason = stopped_reason or ("；".join(fallback_notes) if fallback_notes else None)
+        meta = {
+            "requested": max_results,
+            "fetched": len(papers),
+            "query": term,
+            "batch_size": batch_size,
+            "batch_interval_seconds": MIN_ARXIV_INTERVAL_SECONDS,
+            "batches_attempted": batches_attempted,
+            "batches_succeeded": batches_succeeded,
+            "max_batches": max_batches,
+            "fallback_notes": fallback_notes,
+            "partial": len(papers) < max_results or bool(stopped_reason),
+            "partial_reason": partial_reason,
+        }
+        return papers, meta
+
+    detail = "; ".join(errors[-3:]) if errors else "无可用结果"
+    raise RuntimeError(f"arXiv 拉取失败，所有分批请求均未成功: {detail}")
+
+
+def fetch_arxiv_papers(query: str, max_results: int = 10, category: str | None = None) -> list[dict]:
+    papers, _ = fetch_arxiv_papers_with_meta(query, max_results=max_results, category=category)
+    return papers
+
+
+def fetch_arxiv_papers_single_request_legacy(
+    query: str,
+    max_results: int = 10,
+    category: str | None = None,
+) -> list[dict]:
+    """Legacy single-request implementation kept for rollback."""
+    q = format_arxiv_query(query) if query.strip() else "all"
+    max_results = max(1, min(max_results, 50))
+    search = arxiv.Search(query=q, max_results=max_results, sort_by=arxiv.SortCriterion.SubmittedDate)
     try:
         return _fetch_with_httpx(q, max_results)
         # Rollback path:
         # return _fetch_with_arxiv_package_legacy(search, max_results)
-    except Exception as e:
-        if _is_arxiv_rate_limit_error(e):
-            raise RuntimeError("arXiv 请求频繁，请稍后重试（HTTP 429）") from e
-        last_error = e
-        if _is_transient_arxiv_read_error(e):
-            time.sleep(TRANSIENT_RETRY_DELAY_SECONDS)
+    except Exception as exc:
+        if _is_arxiv_rate_limit_error(exc):
+            raise RuntimeError("arXiv 请求频繁，请稍后重试（HTTP 429）") from exc
+        if _is_transient_arxiv_read_error(exc):
             try:
-                retry_max_results = min(max_results, 5)
-                return _fetch_with_httpx(q, retry_max_results, enforce_interval=False)
+                return _fetch_with_httpx(q, min(max_results, 3), enforce_interval=False)
                 # Rollback path:
-                # return _fetch_with_arxiv_package_legacy(search, retry_max_results, enforce_interval=False)
+                # return _fetch_with_arxiv_package_legacy(search, min(max_results, 3), enforce_interval=False)
             except Exception as retry_error:
-                if _is_arxiv_rate_limit_error(retry_error):
-                    raise RuntimeError("arXiv 请求频繁，请稍后重试（HTTP 429），这不是断流快速重试") from retry_error
-                last_error = retry_error
-            raise RuntimeError(f"arXiv 连接中断，已用较小批量快速重试 1 次仍失败: {last_error}") from last_error
-        raise RuntimeError(f"arXiv 拉取失败: {e}") from e
+                raise RuntimeError(f"arXiv 连接中断，已用 3 篇小批量快速重试仍失败: {retry_error}") from retry_error
+        raise RuntimeError(f"arXiv 拉取失败: {exc}") from exc

@@ -72,7 +72,7 @@ async def ensure_default_automations(db: AsyncSession) -> None:
 def _limits_for_mode(sub: Subscription, mode: str) -> tuple[int, int]:
     if mode == "weekly":
         return sub.weekly_fetch_limit or 15, sub.weekly_brief_limit or 4
-    return sub.daily_fetch_limit or 6, sub.daily_brief_limit or 2
+    return sub.daily_fetch_limit or 5, sub.daily_brief_limit or 2
 
 
 async def _run_for_subscription(db: AsyncSession, automation: TrackerAutomation, sub_id: int) -> dict:
@@ -90,6 +90,7 @@ async def _run_for_subscription(db: AsyncSession, automation: TrackerAutomation,
         "brief_limit": brief_limit,
         "generate_briefs": True,
         "use_library_recommend": True,
+        "trigger_type": "automation",
     }
     tracker_run, task, reused = await get_or_create_tracker_run(db, **run_kwargs)
     payload = {

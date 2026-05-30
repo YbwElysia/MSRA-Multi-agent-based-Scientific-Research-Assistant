@@ -78,6 +78,10 @@
                    @click="$router.push('/tracker?tab=fetch')">
                   <span class="tree-line" />仅采集
                 </a>
+                <a class="tree-child" :class="{ active: route.query.tab === 'records' && isActive('/tracker') }"
+                   @click="$router.push('/tracker?tab=records')">
+                  <span class="tree-line" />生成记录
+                </a>
               </div>
             </transition>
           </div>

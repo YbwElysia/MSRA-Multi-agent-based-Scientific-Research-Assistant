@@ -19,7 +19,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.llm import get_chat_llm
-from app.services.arxiv_service import fetch_arxiv_papers
+from app.services.arxiv_service import fetch_arxiv_papers_with_meta
 
 
 POLITE_PREFIX_RE = re.compile(
@@ -34,15 +34,18 @@ def tool_arxiv_daily_fetch(
     keywords: str,
     arxiv_category: str | None = None,
     max_results: int = 20,
+    mode: str = "daily",
 ) -> tuple[list[dict], dict]:
     """工具：arxiv_daily_fetch — 从 arXiv 获取最新论文（类似 Daily Papers 数据源）。"""
     query = keywords.strip() or "all"
-    papers = fetch_arxiv_papers(query, max_results=max_results, category=arxiv_category)
+    papers, fetch_meta = fetch_arxiv_papers_with_meta(query, max_results=max_results, category=arxiv_category)
     meta = {
         "tool": "arxiv_daily_fetch",
         "query": query,
         "category": arxiv_category,
         "count": len(papers),
+        "mode": mode,
+        **fetch_meta,
         "source": "arxiv API (papers sorted by submission date)",
     }
     return papers, meta
@@ -97,7 +100,9 @@ async def tool_papers_rank_cluster(
             SystemMessage(
                 content=(
                     "你是 TrackerAgent 的排序工具。根据用户研究方向，为每篇论文输出："
-                    "relevance_score(0-1)、topic_tags(列表)、rank(整数，1最相关)。"
+                    "relevance_score(0-1)、topic_tags(列表)、rank(整数，1最相关)、"
+                    "reading_tags(从 值得精读/快速浏览/适合复现/适合综述引用/方法参考/弱相关 中选1-3个)、"
+                    "reading_reason(一句话说明应该怎么读)。"
                     "返回 JSON 数组，与输入论文 arxiv_id 一一对应。"
                 )
             ),
@@ -125,6 +130,8 @@ async def tool_papers_rank_cluster(
                 **p,
                 "relevance_score": float(s.get("relevance_score", 0.5)),
                 "topic_tags": s.get("topic_tags", []),
+                "reading_tags": s.get("reading_tags", []),
+                "reading_reason": s.get("reading_reason"),
                 "rank": int(s.get("rank", 999)),
             }
         )
@@ -198,7 +205,10 @@ async def tool_library_recommend(
             SystemMessage(
                 content=(
                     "你是个性化推荐工具。根据用户文献库的研究兴趣，从候选 arXiv 论文中选出最相关的 top_k 篇。"
-                    "返回 JSON: {\"recommendations\": [{\"arxiv_id\",\"score\",\"reason\"}]}"
+                    "返回 JSON: {\"recommendations\": [{\"arxiv_id\",\"score\",\"reason\","
+                    "\"relation_type\",\"related_library_titles\"}]}。"
+                    "relation_type 从 延续/对比/补充/应用相似/方法相似 中选一个；"
+                    "related_library_titles 最多给 2 个文献库标题。"
                 )
             ),
             HumanMessage(
@@ -219,7 +229,16 @@ async def tool_library_recommend(
     ranked = []
     for p in candidate_papers:
         if p["arxiv_id"] in rec_map:
-            ranked.append({**p, "recommend_reason": rec_map[p["arxiv_id"]].get("reason"), "recommend_score": rec_map[p["arxiv_id"]].get("score")})
+            rec = rec_map[p["arxiv_id"]]
+            ranked.append(
+                {
+                    **p,
+                    "recommend_reason": rec.get("reason"),
+                    "recommend_score": rec.get("score"),
+                    "relation_type": rec.get("relation_type"),
+                    "related_library_titles": rec.get("related_library_titles") or [],
+                }
+            )
     ranked.sort(key=lambda x: float(x.get("recommend_score") or 0), reverse=True)
     if not ranked:
         ranked = candidate_papers[:top_k]
@@ -232,13 +251,22 @@ async def tool_digest_compose(
     digest_type: str,
     subscription_name: str,
     interest_keywords: str,
+    history_context: dict | None = None,
 ) -> tuple[str, dict]:
     """工具：digest_compose — 生成日报/周报/热点趋势 Markdown。"""
     llm = get_chat_llm(temperature=0.3)
     material_limit = {"daily": 10, "weekly": 20, "trends": 20}.get(digest_type, 12)
     abstract_limit = 420 if digest_type == "weekly" else 500
     briefs = "\n\n---\n\n".join(
-        f"### {p.get('title')}\n{p.get('brief_markdown') or p.get('abstract', '')[:abstract_limit]}"
+        (
+            f"### {p.get('title')}\n"
+            f"阅读标签: {', '.join(p.get('reading_tags') or []) or '未标注'}\n"
+            f"阅读理由: {p.get('reading_reason') or '暂无'}\n"
+            f"文献库关联: {p.get('relation_type') or '暂无'}；"
+            f"{'；'.join((p.get('related_library_titles') or [])[:2]) or '暂无'}\n"
+            f"推荐理由: {p.get('recommend_reason') or '暂无'}\n\n"
+            f"{p.get('brief_markdown') or p.get('abstract', '')[:abstract_limit]}"
+        )
         for p in papers[:material_limit]
     )
     type_hint = {
@@ -286,7 +314,9 @@ async def tool_digest_compose(
             HumanMessage(
                 content=(
                     f"订阅: {subscription_name}\n方向: {interest_keywords}\n"
-                    f"共 {len(papers)} 篇\n\n{briefs}"
+                    f"共 {len(papers)} 篇\n\n"
+                    f"近期方向上下文:\n{json.dumps(history_context or {}, ensure_ascii=False)}\n\n"
+                    f"论文材料:\n{briefs}"
                 )
             ),
         ]

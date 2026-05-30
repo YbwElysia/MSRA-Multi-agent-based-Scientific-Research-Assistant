@@ -2,9 +2,9 @@
   <div class="tracker-page">
     <header class="workspace-head">
       <div>
-        <div class="eyebrow">前沿跟踪 / {{ pageTitle }}</div>
-        <h1>{{ pageTitle }}</h1>
-        <p>{{ pageDesc }}</p>
+        <div class="eyebrow">前沿跟踪 / {{ displayPageTitle }}</div>
+        <h1>{{ displayPageTitle }}</h1>
+        <p>{{ displayPageDesc }}</p>
       </div>
       <div v-if="mode" class="runbar">
         <el-select v-model="selectedSub" placeholder="选择订阅" size="small" :disabled="!subs.length">
@@ -87,27 +87,31 @@
           />
           <el-button size="small" @click="searchSubscriptions">查询</el-button>
         </div>
+        <div v-if="!subTotal" class="sub-empty">
+          <strong>暂无订阅</strong>
+          <span>先在左侧新增一个订阅，日报、周报和自动化计划都会围绕订阅运行。</span>
+        </div>
         <el-table
+          v-else
           :data="subPageItems"
           size="small"
           class="sub-table"
-          empty-text="暂无订阅"
           @row-click="row => selectedSub = row.id"
         >
-          <el-table-column prop="name" label="名称" min-width="130" />
-          <el-table-column label="研究方向" min-width="190" show-overflow-tooltip>
+          <el-table-column prop="name" label="名称" min-width="120" />
+          <el-table-column label="研究方向" min-width="180" show-overflow-tooltip>
             <template #default="{ row }">{{ row.user_query || row.keywords }}</template>
           </el-table-column>
-          <el-table-column label="arXiv" width="130">
+          <el-table-column label="arXiv" width="120">
             <template #default="{ row }">{{ categoryLabel(row.arxiv_category, row.arxiv_category_label) }}</template>
           </el-table-column>
-          <el-table-column label="日报" width="95">
+          <el-table-column label="日报" width="84">
             <template #default="{ row }">{{ subLimit(row, 'daily_fetch_limit') }}/{{ subLimit(row, 'daily_brief_limit') }}</template>
           </el-table-column>
-          <el-table-column label="周报" width="95">
+          <el-table-column label="周报" width="84">
             <template #default="{ row }">{{ subLimit(row, 'weekly_fetch_limit') }}/{{ subLimit(row, 'weekly_brief_limit') }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="130" fixed="right">
+          <el-table-column label="操作" width="120">
             <template #default="{ row }">
               <el-button size="small" link type="primary" @click.stop="openEditSub(row)">编辑</el-button>
               <el-button size="small" link type="danger" @click.stop="deleteSub(row)">删除</el-button>
@@ -165,6 +169,79 @@
           </div>
         </div>
       </div>
+    </section>
+
+    <section v-else-if="section === 'records'" class="records-workspace">
+      <div class="records-toolbar">
+        <el-input
+          v-model="recordFilters.keyword"
+          placeholder="搜索订阅、关键词或任务"
+          clearable
+          size="small"
+          @keyup.enter="searchRecords"
+          @clear="searchRecords"
+        />
+        <el-select v-model="recordFilters.mode" placeholder="类型" clearable size="small">
+          <el-option label="日报" value="daily" />
+          <el-option label="周报" value="weekly" />
+          <el-option label="趋势分析" value="trends" />
+          <el-option label="仅采集" value="fetch_only" />
+        </el-select>
+        <el-select v-model="recordFilters.status" placeholder="状态" clearable size="small">
+          <el-option label="排队中" value="pending" />
+          <el-option label="运行中" value="running" />
+          <el-option label="已完成" value="completed" />
+          <el-option label="失败" value="failed" />
+        </el-select>
+        <el-select v-model="recordFilters.trigger_type" placeholder="来源" clearable size="small">
+          <el-option label="手动提交" value="manual" />
+          <el-option label="自动计划" value="automation" />
+        </el-select>
+        <el-button size="small" type="primary" @click="searchRecords">查询</el-button>
+      </div>
+
+      <el-table v-loading="recordsLoading" :data="recordItems" size="small" class="records-table" empty-text="暂无生成记录">
+        <el-table-column label="任务" min-width="180">
+          <template #default="{ row }">
+            <div class="record-title">
+              <strong>{{ row.mode_label }}</strong>
+              <span>{{ row.subscription_name || row.topic_key }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }">
+            <el-tag :type="recordStatusType(row.status)" size="small">{{ row.status_label }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="来源" width="100">
+          <template #default="{ row }">{{ row.trigger_type === 'automation' ? '自动计划' : '手动提交' }}</template>
+        </el-table-column>
+        <el-table-column label="提交时间" width="170">
+          <template #default="{ row }">{{ formatTime(row.submitted_at) }}</template>
+        </el-table-column>
+        <el-table-column label="结果" min-width="230" show-overflow-tooltip>
+          <template #default="{ row }">{{ recordResultText(row) }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="180" fixed="right">
+          <template #default="{ row }">
+            <el-button size="small" link type="primary" @click="openRecordDetail(row)">详情</el-button>
+            <el-button v-if="row.subscription_id" size="small" link @click="goRecord(row)">
+              {{ row.digest_id ? '查看结果' : '查看任务' }}
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-pagination
+        v-model:current-page="recordPage"
+        v-model:page-size="recordPageSize"
+        small
+        layout="prev, pager, next, total"
+        :total="recordTotal"
+        :page-sizes="[10, 20, 50]"
+        @current-change="loadRecords"
+        @size-change="handleRecordPageSizeChange"
+      />
     </section>
 
     <section v-else class="mode-workspace">
@@ -341,6 +418,39 @@
       </template>
     </el-dialog>
 
+    <el-dialog v-model="recordDetailVisible" title="生成记录详情" width="760px">
+      <div v-if="recordDetail" class="record-detail">
+        <div class="detail-grid">
+          <div><span>任务类型</span><strong>{{ recordDetail.record?.mode_label }}</strong></div>
+          <div><span>状态</span><strong>{{ recordDetail.record?.status_label }}</strong></div>
+          <div><span>订阅</span><strong>{{ recordDetail.record?.subscription_name || '-' }}</strong></div>
+          <div><span>来源</span><strong>{{ recordDetail.record?.trigger_type === 'automation' ? '自动计划' : '手动提交' }}</strong></div>
+          <div><span>提交时间</span><strong>{{ formatTime(recordDetail.record?.submitted_at) }}</strong></div>
+          <div><span>开始时间</span><strong>{{ formatTime(recordDetail.record?.started_at) || '-' }}</strong></div>
+          <div><span>结束时间</span><strong>{{ formatTime(recordDetail.record?.finished_at) || '-' }}</strong></div>
+          <div><span>周期</span><strong>{{ recordDetail.record?.period_key || '-' }}</strong></div>
+        </div>
+        <div class="detail-summary">
+          <h3>执行结果</h3>
+          <p>{{ recordResultText(recordDetail.record || {}) }}</p>
+        </div>
+        <div v-if="recordDetail.record?.error_message" class="detail-error">
+          <h3>失败原因</h3>
+          <p>{{ recordDetail.record.error_message }}</p>
+        </div>
+        <div class="detail-summary">
+          <h3>执行参数</h3>
+          <pre>{{ JSON.stringify(recordDetail.record?.input_payload || {}, null, 2) }}</pre>
+        </div>
+      </div>
+      <template #footer>
+        <el-button size="small" @click="recordDetailVisible = false">关闭</el-button>
+        <el-button v-if="recordDetail?.record?.subscription_id" size="small" type="primary" @click="goRecord(recordDetail.record)">
+          查看对应页面
+        </el-button>
+      </template>
+    </el-dialog>
+
     <teleport to="body">
       <transition name="modal-fade">
         <div v-if="expandedPaper" class="paper-overlay" @click.self="expandedPaper = null">
@@ -404,8 +514,16 @@ const automationPickerPage = ref(1)
 const automationPickerPageSize = ref(8)
 const automationPickerTotal = ref(0)
 const automationPickerItems = ref([])
+const recordsLoading = ref(false)
+const recordItems = ref([])
+const recordPage = ref(1)
+const recordPageSize = ref(20)
+const recordTotal = ref(0)
+const recordFilters = ref({ keyword: '', mode: '', status: '', trigger_type: '' })
+const recordDetailVisible = ref(false)
+const recordDetail = ref(null)
 const defaultTrackingConfig = {
-  daily_fetch_limit: 6,
+  daily_fetch_limit: 5,
   daily_brief_limit: 2,
   weekly_fetch_limit: 15,
   weekly_brief_limit: 4,
@@ -478,6 +596,12 @@ const pageDesc = computed(() => ({
   trends: '观察热点方向、主题分布和重点论文。',
   fetch: '只拉取 arXiv、去重并保存论文，不调用 LLM。',
 }[section.value]))
+const displayPageTitle = computed(() => section.value === 'records' ? '生成记录' : pageTitle.value)
+const displayPageDesc = computed(() => (
+  section.value === 'records'
+    ? '查看什么时候提交了什么任务、执行状态、结果摘要和失败原因。'
+    : pageDesc.value
+))
 const runLabel = computed(() => ({
   daily: '生成今日日报',
   weekly: '生成本周周报',
@@ -537,7 +661,7 @@ function normalizeSection(value) {
   if (key === 'subs') return 'subscriptions'
   if (key === 'briefs' || key === 'digests') return 'daily'
   if (key === 'fetch_only') return 'fetch'
-  return ['subscriptions', 'daily', 'weekly', 'trends', 'fetch'].includes(key) ? key : 'daily'
+  return ['subscriptions', 'daily', 'weekly', 'trends', 'fetch', 'records'].includes(key) ? key : 'daily'
 }
 
 function runKey(runMode, subId = selectedSub.value) {
@@ -745,6 +869,84 @@ function formatApiError(e) {
   return e.message || '请求失败'
 }
 
+function recordStatusType(status) {
+  return {
+    pending: 'warning',
+    running: 'primary',
+    completed: 'success',
+    failed: 'danger',
+  }[status] || 'info'
+}
+
+function recordResultText(row) {
+  if (!row) return '-'
+  if (row.error_message) return row.error_message
+  const summary = row.summary || {}
+  const fetched = summary.fetched_count
+  const deduped = summary.deduped_count
+  const tracked = summary.tracked_count
+  if ([fetched, deduped, tracked].some(v => v !== undefined && v !== null)) {
+    const prefix = summary.partial ? '部分完成：' : ''
+    const suffix = summary.partial_reason ? `；${summary.partial_reason}` : ''
+    return `${prefix}拉取 ${fetched ?? '-'}，去重后 ${deduped ?? '-'}，新增 ${tracked ?? '-'}${suffix}`
+  }
+  if (row.status === 'pending') return '任务已提交，等待执行'
+  if (row.status === 'running') return '任务正在执行'
+  if (row.status === 'completed') return row.digest_id ? '报告已生成' : '任务已完成'
+  return '-'
+}
+
+async function loadRecords() {
+  recordsLoading.value = true
+  try {
+    const { data } = await api.get('/tracker/runs', {
+      params: {
+        page: recordPage.value,
+        page_size: recordPageSize.value,
+        keyword: recordFilters.value.keyword || undefined,
+        mode: recordFilters.value.mode || undefined,
+        status: recordFilters.value.status || undefined,
+        trigger_type: recordFilters.value.trigger_type || undefined,
+      },
+    })
+    recordItems.value = data.items
+    recordTotal.value = data.total
+  } catch (e) {
+    lastError.value = `加载生成记录失败：${formatApiError(e)}`
+  } finally {
+    recordsLoading.value = false
+  }
+}
+
+function searchRecords() {
+  recordPage.value = 1
+  loadRecords()
+}
+
+function handleRecordPageSizeChange(size) {
+  recordPageSize.value = size
+  recordPage.value = 1
+  loadRecords()
+}
+
+async function openRecordDetail(row) {
+  try {
+    const { data } = await api.get(`/tracker/runs/${row.id}`)
+    recordDetail.value = data
+    recordDetailVisible.value = true
+  } catch (e) {
+    ElMessage.error(formatApiError(e))
+  }
+}
+
+async function goRecord(row) {
+  if (!row?.subscription_id) return
+  selectedSub.value = row.subscription_id
+  recordDetailVisible.value = false
+  const tab = row.mode === 'fetch_only' ? 'fetch' : row.mode
+  await router.push({ path: '/tracker', query: { tab } })
+}
+
 function resetRunContext() {
   runContextRequestSeq += 1
   currentRunInfo.value = null
@@ -766,7 +968,11 @@ async function load() {
     automations.value = a.data.map(normalizeAutomation)
     if (subs.value.length && !selectedSub.value) selectedSub.value = subs.value[0].id
     await loadSubscriptionsPage()
-    await loadRunContext()
+    if (section.value === 'records') {
+      await loadRecords()
+    } else {
+      await loadRunContext()
+    }
   } catch (e) {
     lastError.value = `加载数据失败：${formatApiError(e)}`
   }
@@ -1180,7 +1386,7 @@ const PaperShowcase = defineComponent({
 }
 .subscriptions-workspace {
   display: grid;
-  grid-template-columns: minmax(260px, 340px) 1fr;
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
   gap: 16px;
 }
 .sub-editor,
@@ -1189,6 +1395,7 @@ const PaperShowcase = defineComponent({
   background: #fff;
   border: 1px solid var(--border);
   border-radius: 8px;
+  min-width: 0;
   padding: 16px;
 }
 .automation-panel {
@@ -1248,6 +1455,30 @@ const PaperShowcase = defineComponent({
   border: 1px solid var(--border-light);
   border-radius: 8px;
   margin-bottom: 10px;
+  max-width: 100%;
+  width: 100%;
+}
+.sub-empty {
+  align-items: flex-start;
+  background: #fafafa;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+  min-height: 120px;
+  justify-content: center;
+  padding: 18px;
+}
+.sub-empty strong {
+  color: #111;
+  font-size: 14px;
+}
+.sub-empty span {
+  font-size: 13px;
+  line-height: 1.5;
 }
 .sub-list {
   display: flex;
@@ -1363,6 +1594,99 @@ const PaperShowcase = defineComponent({
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+.records-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.records-toolbar {
+  align-items: center;
+  background: #fff;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(220px, 1fr) 130px 130px 130px auto;
+  padding: 12px;
+}
+.records-table {
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+}
+.record-title {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.record-title strong {
+  color: #111;
+  font-size: 13px;
+}
+.record-title span {
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.record-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.detail-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.detail-grid > div,
+.detail-summary,
+.detail-error {
+  background: #fff;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.detail-grid span {
+  color: var(--muted);
+  display: block;
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+.detail-grid strong {
+  color: #111;
+  font-size: 13px;
+}
+.detail-summary h3,
+.detail-error h3 {
+  color: #111;
+  font-size: 13px;
+  margin: 0 0 8px;
+}
+.detail-summary p,
+.detail-error p {
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+  margin: 0;
+}
+.detail-summary pre {
+  background: #f8fafc;
+  border-radius: 6px;
+  color: #334155;
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 10px;
+  white-space: pre-wrap;
+}
+.detail-error {
+  background: #fef2f2;
+  border-color: #fecaca;
 }
 .context-strip {
   display: grid;

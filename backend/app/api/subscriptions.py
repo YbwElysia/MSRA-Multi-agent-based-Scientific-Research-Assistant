@@ -152,7 +152,7 @@ async def delete_subscription(sub_id: int, db: AsyncSession = Depends(get_db)):
 def _limits_for_mode(sub: Subscription, mode: str) -> tuple[int, int]:
     if mode == "weekly":
         return sub.weekly_fetch_limit or 15, sub.weekly_brief_limit or 4
-    return sub.daily_fetch_limit or 6, sub.daily_brief_limit or 2
+    return sub.daily_fetch_limit or 5, sub.daily_brief_limit or 2
 
 
 @router.post("/{sub_id}/run-digest", response_model=MessageResponse)
@@ -176,6 +176,7 @@ async def run_digest(
         "brief_limit": brief_limit,
         "generate_briefs": True,
         "use_library_recommend": True,
+        "trigger_type": "manual",
     }
     tracker_run, task, reused = await get_or_create_tracker_run(db, **run_kwargs)
     payload = {
