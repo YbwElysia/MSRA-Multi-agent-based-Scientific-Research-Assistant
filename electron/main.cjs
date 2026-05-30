@@ -27,12 +27,24 @@ function getPythonCommand() {
   if (process.env.DIANZI_PYTHON && fs.existsSync(process.env.DIANZI_PYTHON)) {
     return process.env.DIANZI_PYTHON
   }
+
+  const localPythonRoot = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python')
+  const localPythonCandidates = fs.existsSync(localPythonRoot)
+    ? fs
+        .readdirSync(localPythonRoot)
+        .filter((name) => /^Python\d+/i.test(name))
+        .sort()
+        .reverse()
+        .map((name) => path.join(localPythonRoot, name, 'python.exe'))
+    : []
+
   const candidates = [
     process.env.CONDA_PREFIX && path.join(process.env.CONDA_PREFIX, 'python.exe'),
     'D:\\Programing\\miniconda3\\envs\\dianzianli\\python.exe',
     path.join(process.env.USERPROFILE || '', 'miniconda3', 'envs', 'dianzianli', 'python.exe'),
     path.join(process.env.USERPROFILE || '', 'anaconda3', 'envs', 'dianzianli', 'python.exe'),
     path.join(process.env.LOCALAPPDATA || '', 'miniconda3', 'envs', 'dianzianli', 'python.exe'),
+    ...localPythonCandidates,
   ].filter(Boolean)
   for (const c of candidates) {
     if (fs.existsSync(c)) return c

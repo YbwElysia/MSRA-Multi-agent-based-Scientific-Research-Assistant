@@ -1,7 +1,7 @@
 import enum
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import JSON, DateTime, Enum, Float, ForeignKey, String, Text, func
+from sqlalchemy import JSON, Date, DateTime, Enum, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -45,9 +45,18 @@ class Subscription(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(128))
     keywords: Mapped[str] = mapped_column(Text)
+    user_query: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_query: Mapped[str | None] = mapped_column(Text, nullable=True)
+    query_strategy: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     arxiv_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    arxiv_category_label: Mapped[str | None] = mapped_column(String(128), nullable=True)
     is_active: Mapped[bool] = mapped_column(default=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     seen_arxiv_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
+    daily_fetch_limit: Mapped[int] = mapped_column(Integer, default=5)
+    daily_brief_limit: Mapped[int] = mapped_column(Integer, default=2)
+    weekly_fetch_limit: Mapped[int] = mapped_column(Integer, default=15)
+    weekly_brief_limit: Mapped[int] = mapped_column(Integer, default=4)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     tracked_papers: Mapped[list["TrackedPaper"]] = relationship(
@@ -94,6 +103,65 @@ class AgentTask(Base):
     traces: Mapped[list["AgentTrace"]] = relationship(back_populates="task", cascade="all, delete-orphan")
 
 
+class TrackerRun(Base):
+    __tablename__ = "tracker_runs"
+    __table_args__ = (
+        UniqueConstraint("topic_key", "mode", "run_date", name="uq_tracker_run_topic_mode_date"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    topic_key: Mapped[str] = mapped_column(String(256), index=True)
+    mode: Mapped[str] = mapped_column(String(32), index=True)
+    run_date: Mapped[date] = mapped_column(Date, index=True)
+    period_key: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    status: Mapped[TaskStatus] = mapped_column(Enum(TaskStatus), default=TaskStatus.pending)
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("agent_tasks.id"), nullable=True, index=True)
+    digest_id: Mapped[int | None] = mapped_column(ForeignKey("digests.id"), nullable=True, index=True)
+    subscription_id: Mapped[int | None] = mapped_column(ForeignKey("subscriptions.id"), nullable=True, index=True)
+    input_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    trigger_type: Mapped[str] = mapped_column(String(32), default="manual")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class TrackerAutomation(Base):
+    __tablename__ = "tracker_automations"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128))
+    mode: Mapped[str] = mapped_column(String(32), index=True)
+    is_enabled: Mapped[bool] = mapped_column(default=False)
+    subscription_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
+    run_time: Mapped[str] = mapped_column(String(5), default="09:00")
+    weekday: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class TrackerAutomationRun(Base):
+    __tablename__ = "tracker_automation_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    automation_id: Mapped[int | None] = mapped_column(ForeignKey("tracker_automations.id"), nullable=True, index=True)
+    mode: Mapped[str] = mapped_column(String(32), index=True)
+    scheduled_for: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    status: Mapped[TaskStatus] = mapped_column(Enum(TaskStatus), default=TaskStatus.pending)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class AgentTrace(Base):
     __tablename__ = "agent_traces"
 
@@ -120,6 +188,10 @@ class Digest(Base):
     paper_ids: Mapped[list | None] = mapped_column(JSON, nullable=True)
     meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     subscription_id: Mapped[int | None] = mapped_column(ForeignKey("subscriptions.id"), nullable=True)
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("agent_tasks.id"), nullable=True, index=True)
+    topic_key: Mapped[str | None] = mapped_column(String(256), nullable=True, index=True)
+    run_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
+    period_key: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

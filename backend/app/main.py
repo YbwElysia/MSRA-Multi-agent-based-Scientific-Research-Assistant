@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -10,12 +10,19 @@ from app.api.router import api_router
 from app.core.config import get_settings
 from app.core.database import init_db
 from app.core.paths import get_project_root
+from app.services.tracker_automation_service import start_tracker_automation_scheduler
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    yield
+    scheduler_task = start_tracker_automation_scheduler()
+    try:
+        yield
+    finally:
+        scheduler_task.cancel()
+        with suppress(Exception):
+            await scheduler_task
 
 
 def create_app() -> FastAPI:

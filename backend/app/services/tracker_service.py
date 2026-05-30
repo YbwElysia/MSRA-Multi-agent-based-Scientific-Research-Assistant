@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from sqlalchemy import select
+import asyncio
+import hashlib
+from datetime import date, datetime, timedelta
+
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.trace_logger import TraceLogger
@@ -14,7 +18,182 @@ from app.agents.tracker_tools import (
     tool_papers_dedupe,
     tool_papers_rank_cluster,
 )
-from app.models.entities import AgentTask, Digest, Paper, Subscription, TaskStatus, TrackedPaper
+from app.models.entities import AgentTask, Digest, Paper, Subscription, TaskStatus, TrackedPaper, TrackerRun
+from app.services.subscription_strategy import subscription_search_query
+
+
+BRIEF_LIMIT_BY_MODE = {
+    "daily": 5,
+    "recommend": 5,
+    "weekly": 12,
+    "trends": 12,
+}
+
+MIN_REPORT_PAPERS_BY_MODE = {
+    "daily": 3,
+    "weekly": 8,
+    "trends": 8,
+    "recommend": 3,
+}
+
+
+def current_tracker_period(mode: str, today: date | None = None) -> tuple[date, str]:
+    current = today or date.today()
+    normalized_mode = normalize_tracker_mode(mode)
+    if normalized_mode == "weekly":
+        iso_year, iso_week, iso_weekday = current.isocalendar()
+        period_start = current - timedelta(days=iso_weekday - 1)
+        return period_start, f"{iso_year}-W{iso_week:02d}"
+    return current, current.isoformat()
+
+
+def tracker_run_date(mode: str = "daily") -> date:
+    run_date, _ = current_tracker_period(mode)
+    return run_date
+
+
+def normalize_tracker_mode(mode: str) -> str:
+    allowed = {"daily", "weekly", "trends", "fetch_only", "recommend"}
+    value = (mode or "daily").strip().lower()
+    if value not in allowed:
+        raise ValueError(f"Unsupported tracker mode: {mode}")
+    return value
+
+
+def digest_type_for_mode(mode: str) -> str:
+    if mode in ("daily", "fetch_only", "recommend"):
+        return "daily"
+    return mode
+
+
+def make_tracker_topic_key(
+    subscription_id: int | None,
+    keywords: str | None,
+    arxiv_category: str | None,
+) -> str:
+    if subscription_id:
+        return f"sub:{subscription_id}"
+    normalized_keywords = " ".join((keywords or "").lower().replace(",", " ").split())
+    normalized_category = (arxiv_category or "").strip().lower()
+    raw = f"{normalized_keywords}|{normalized_category}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return f"kw:{digest}"
+
+
+async def get_or_create_tracker_run(
+    db: AsyncSession,
+    *,
+    mode: str,
+    subscription_id: int | None = None,
+    keywords: str | None = None,
+    arxiv_category: str | None = None,
+    max_results: int = 20,
+    brief_limit: int | None = None,
+    generate_briefs: bool = True,
+    use_library_recommend: bool = True,
+    trigger_type: str = "manual",
+) -> tuple[TrackerRun, AgentTask, bool]:
+    mode = normalize_tracker_mode(mode)
+    run_date, period_key = current_tracker_period(mode)
+    topic_key = make_tracker_topic_key(subscription_id, keywords, arxiv_category)
+    payload = {
+        "mode": mode,
+        "subscription_id": subscription_id,
+        "keywords": keywords,
+        "arxiv_category": arxiv_category,
+        "max_results": max_results,
+        "brief_limit": brief_limit,
+        "generate_briefs": generate_briefs,
+        "use_library_recommend": use_library_recommend,
+        "trigger_type": trigger_type,
+        "topic_key": topic_key,
+        "run_date": run_date.isoformat(),
+        "period_key": period_key,
+    }
+    legacy_period_filter = TrackerRun.run_date == run_date
+    if mode == "weekly":
+        legacy_period_filter = TrackerRun.run_date.between(run_date, run_date + timedelta(days=6))
+
+    existing = await db.execute(
+        select(TrackerRun)
+        .where(
+            TrackerRun.topic_key == topic_key,
+            TrackerRun.mode == mode,
+            or_(
+                TrackerRun.period_key == period_key,
+                (TrackerRun.period_key.is_(None) & legacy_period_filter),
+            ),
+        )
+        .order_by(TrackerRun.created_at.desc())
+        .limit(1)
+    )
+    tracker_run = existing.scalar_one_or_none()
+    if tracker_run:
+        tracker_run.period_key = tracker_run.period_key or period_key
+        if tracker_run.status == TaskStatus.failed:
+            task = AgentTask(
+                task_type=f"tracker_{mode}",
+                status=TaskStatus.pending,
+                input_payload=payload,
+            )
+            db.add(task)
+            await db.flush()
+            tracker_run.task_id = task.id
+            tracker_run.status = TaskStatus.pending
+            tracker_run.digest_id = None
+            tracker_run.input_payload = payload
+            tracker_run.error_message = None
+            tracker_run.trigger_type = trigger_type
+            tracker_run.started_at = None
+            tracker_run.finished_at = None
+            await db.commit()
+            await db.refresh(tracker_run)
+            await db.refresh(task)
+            return tracker_run, task, False
+
+        task = await db.get(AgentTask, tracker_run.task_id) if tracker_run.task_id else None
+        if task:
+            return tracker_run, task, True
+
+        task = AgentTask(
+            task_type=f"tracker_{mode}",
+            status=tracker_run.status,
+            input_payload=payload,
+        )
+        db.add(task)
+        await db.flush()
+        tracker_run.task_id = task.id
+        tracker_run.input_payload = payload
+        tracker_run.trigger_type = tracker_run.trigger_type or trigger_type
+        await db.commit()
+        await db.refresh(tracker_run)
+        await db.refresh(task)
+        return tracker_run, task, True
+
+    task = AgentTask(
+        task_type=f"tracker_{mode}",
+        status=TaskStatus.pending,
+        input_payload=payload,
+    )
+    db.add(task)
+    await db.flush()
+
+    tracker_run = TrackerRun(
+        topic_key=topic_key,
+        mode=mode,
+        run_date=run_date,
+        period_key=period_key,
+        status=TaskStatus.pending,
+        task_id=task.id,
+        subscription_id=subscription_id,
+        input_payload=payload,
+        trigger_type=trigger_type,
+    )
+    db.add(tracker_run)
+    await db.commit()
+    await db.refresh(tracker_run)
+    await db.refresh(task)
+    return tracker_run, task, False
 
 
 async def _log(logger: TraceLogger, action: str, tool_meta: dict, thought: str | None = None) -> None:
@@ -69,31 +248,138 @@ async def _save_tracked(
     return saved
 
 
+async def _history_context(
+    db: AsyncSession,
+    subscription_id: int | None,
+    current_arxiv_ids: set[str],
+    limit: int = 80,
+) -> dict:
+    if not subscription_id:
+        return {}
+    result = await db.execute(
+        select(TrackedPaper)
+        .where(TrackedPaper.subscription_id == subscription_id)
+        .order_by(TrackedPaper.created_at.desc())
+        .limit(limit)
+    )
+    history = [paper for paper in result.scalars().all() if paper.arxiv_id not in current_arxiv_ids]
+    topic_counts: dict[str, int] = {}
+    category_counts: dict[str, int] = {}
+    for paper in history:
+        for tag in paper.topic_tags or []:
+            topic_counts[str(tag)] = topic_counts.get(str(tag), 0) + 1
+        for category in paper.categories or []:
+            category_counts[str(category)] = category_counts.get(str(category), 0) + 1
+    top_topics = sorted(topic_counts.items(), key=lambda item: item[1], reverse=True)[:8]
+    top_categories = sorted(category_counts.items(), key=lambda item: item[1], reverse=True)[:8]
+    return {
+        "recent_paper_count": len(history),
+        "recent_topics": [{"topic": topic, "count": count} for topic, count in top_topics],
+        "recent_categories": [{"category": category, "count": count} for category, count in top_categories],
+        "note": "用于判断本次结果与近期方向的延续、变化和证据强弱。",
+    }
+
+
+def _top_categories(papers: list[dict], limit: int = 5) -> list[dict]:
+    counts: dict[str, int] = {}
+    for paper in papers:
+        for category in paper.get("categories") or []:
+            counts[category] = counts.get(category, 0) + 1
+    return [
+        {"category": category, "count": count}
+        for category, count in sorted(counts.items(), key=lambda item: item[1], reverse=True)[:limit]
+    ]
+
+
+def _fetch_quality_message(
+    *,
+    fetched_count: int,
+    deduped_count: int,
+    tracked_count: int,
+    top_categories: list[dict],
+) -> str:
+    duplicate_count = max(fetched_count - deduped_count, 0)
+    category_text = "、".join(f"{item['category']}({item['count']})" for item in top_categories) or "暂无"
+    if tracked_count:
+        base = f"本次新增 {tracked_count} 篇论文，主要分类：{category_text}。"
+    else:
+        base = "本次没有新增论文，可能是 arXiv 暂无新结果或已被去重。"
+
+    if fetched_count and duplicate_count / max(fetched_count, 1) >= 0.7:
+        return f"{base} 去重率较高，说明该订阅近期重复结果较多，可以考虑微调研究方向。"
+    if fetched_count and tracked_count <= 1:
+        return f"{base} 新增较少，说明该方向今天更新不多，或关键词较窄。"
+    return f"{base} 采集质量正常，可继续生成日报或导入重点论文。"
+
+
+def _traceability_markdown(
+    *,
+    fetched_count: int,
+    deduped_count: int,
+    report_count: int,
+    brief_count: int,
+    tools_used: list[str],
+) -> str:
+    tools = ", ".join(tools_used) or "无"
+    return (
+        "\n\n## 本报告生成依据\n"
+        f"- arXiv 拉取：{fetched_count} 篇\n"
+        f"- 去重后：{deduped_count} 篇\n"
+        f"- 纳入报告：{report_count} 篇\n"
+        f"- 生成简报：{brief_count} 篇\n"
+        f"- 使用工具：{tools}\n"
+        "- 排序依据：订阅方向、文献库相关性、主题归类结果与论文摘要。"
+    )
+
+
 async def run_tracker_workflow(
     db: AsyncSession,
     task: AgentTask,
     *,
     mode: str = "daily",
+    tracker_run_id: int | None = None,
+    topic_key: str | None = None,
+    run_date: str | date | None = None,
+    period_key: str | None = None,
     subscription_id: int | None = None,
     keywords: str | None = None,
     arxiv_category: str | None = None,
     max_results: int = 20,
+    brief_limit: int | None = None,
     generate_briefs: bool = True,
     use_library_recommend: bool = True,
+    trigger_type: str = "manual",
 ) -> dict:
     """
     mode: daily | weekly | trends | fetch_only | recommend
     """
+    mode = normalize_tracker_mode(mode)
+    tracker_run = await db.get(TrackerRun, tracker_run_id) if tracker_run_id else None
+    run_period_key = period_key or (tracker_run.period_key if tracker_run else None)
+    if not run_period_key:
+        _, run_period_key = current_tracker_period(mode)
+    if tracker_run:
+        tracker_run.period_key = tracker_run.period_key or run_period_key
+        tracker_run.status = TaskStatus.running
+        tracker_run.error_message = None
+        tracker_run.trigger_type = tracker_run.trigger_type or trigger_type
+        tracker_run.started_at = tracker_run.started_at or datetime.now()
+        tracker_run.finished_at = None
     task.status = TaskStatus.running
+    task.error_message = None
     await db.commit()
     logger = TraceLogger(db, task.id)
 
     sub: Subscription | None = None
     if subscription_id:
         sub = await db.get(Subscription, subscription_id)
-        if not sub:
+        if not sub or sub.deleted_at:
+            task.status = TaskStatus.failed
+            if tracker_run:
+                tracker_run.status = TaskStatus.failed
+            await db.commit()
             raise ValueError("订阅不存在")
-        keywords = sub.keywords
+        keywords = subscription_search_query(sub)
         arxiv_category = sub.arxiv_category
 
     kw = keywords or "machine learning"
@@ -101,36 +387,128 @@ async def run_tracker_workflow(
     lib, lib_arxiv = await _get_library_context(db)
 
     try:
+        tools_used = []
         # --- Tool 1: arxiv_daily_fetch ---
-        papers, m1 = tool_arxiv_daily_fetch(kw, arxiv_category, max_results)
+        papers, m1 = await asyncio.to_thread(tool_arxiv_daily_fetch, kw, arxiv_category, max_results, mode)
+        fetched_count = len(papers)
         await _log(logger, "call_tool:arxiv_daily_fetch", m1, f"拉取 arXiv 最新论文，关键词: {kw}")
+
+        tools_used.append("arxiv_daily_fetch")
 
         # --- Tool 2: papers_dedupe ---
         papers, m2 = tool_papers_dedupe(papers, seen, lib_arxiv)
+        deduped_count = len(papers)
         await _log(logger, "call_tool:papers_dedupe", m2)
+        tools_used.append("papers_dedupe")
+
+        if mode == "fetch_only":
+            saved = await _save_tracked(db, subscription_id, papers)
+            new_seen = list(seen | {p["arxiv_id"] for p in papers})
+            if sub:
+                sub.seen_arxiv_ids = new_seen
+
+            task.status = TaskStatus.completed
+            if tracker_run:
+                tracker_run.status = TaskStatus.completed
+                tracker_run.error_message = None
+                tracker_run.finished_at = datetime.now()
+            top_categories = _top_categories(papers)
+            fetch_summary = {
+                "fetched_count": fetched_count,
+                "deduped_count": deduped_count,
+                "duplicate_count": max(fetched_count - deduped_count, 0),
+                "tracked_count": len(saved),
+                "top_categories": top_categories,
+                "arxiv_fetch": m1,
+                "partial": bool(m1.get("partial")),
+                "partial_reason": m1.get("partial_reason"),
+                "message": _fetch_quality_message(
+                    fetched_count=fetched_count,
+                    deduped_count=deduped_count,
+                    tracked_count=len(saved),
+                    top_categories=top_categories,
+                ),
+            }
+            task.result = {
+                "mode": mode,
+                "papers": papers,
+                "digest": "",
+                "digest_id": None,
+                "tracker_run_id": tracker_run.id if tracker_run else None,
+                "topic_key": topic_key or (tracker_run.topic_key if tracker_run else None),
+                "run_date": (run_date.isoformat() if isinstance(run_date, date) else run_date)
+                or (tracker_run.run_date.isoformat() if tracker_run else None),
+                "period_key": run_period_key,
+                "tracked_count": len(saved),
+                **fetch_summary,
+                "summary": fetch_summary,
+                "tools": tools_used,
+            }
+            await db.commit()
+            return task.result
 
         # --- Tool 3: library_recommend (可选) ---
+        min_report_papers = MIN_REPORT_PAPERS_BY_MODE.get(mode, 3)
+        if deduped_count < min_report_papers:
+            error_message = (
+                f"{mode} 结果不足：目标拉取 {max_results} 篇，实际拉取 {fetched_count} 篇，"
+                f"去重后 {deduped_count} 篇，低于最低生成阈值 {min_report_papers} 篇。"
+                "请稍后重试或调整订阅检索短语。"
+            )
+            task.result = {
+                "mode": mode,
+                "papers": papers,
+                "digest": "",
+                "digest_id": None,
+                "tracker_run_id": tracker_run.id if tracker_run else None,
+                "topic_key": topic_key or (tracker_run.topic_key if tracker_run else None),
+                "run_date": (run_date.isoformat() if isinstance(run_date, date) else run_date)
+                or (tracker_run.run_date.isoformat() if tracker_run else None),
+                "period_key": run_period_key,
+                "tracked_count": 0,
+                "fetched_count": fetched_count,
+                "deduped_count": deduped_count,
+                "summary": {
+                    "fetched_count": fetched_count,
+                    "deduped_count": deduped_count,
+                    "tracked_count": 0,
+                    "arxiv_fetch": m1,
+                    "partial": True,
+                    "partial_reason": error_message,
+                },
+                "tools": tools_used,
+            }
+            raise ValueError(error_message)
+
         if use_library_recommend and mode in ("daily", "weekly", "recommend"):
-            papers, m3 = await tool_library_recommend(papers, lib, top_k=15)
+            papers, m3 = await tool_library_recommend(papers, lib, top_k=max_results)
+            tools_used.append("library_recommend")
             await _log(logger, "call_tool:library_recommend", m3, "基于文献库个性化筛选")
 
         # --- Tool 4: papers_rank_cluster ---
         papers, m4 = await tool_papers_rank_cluster(papers, kw)
+        tools_used.append("papers_rank_cluster")
         await _log(logger, "call_tool:papers_rank_cluster", m4)
 
         # --- Tool 5: paper_brief_generate ---
-        if generate_briefs:
-            for i, p in enumerate(papers[:12]):
+        effective_brief_limit = BRIEF_LIMIT_BY_MODE.get(mode, 0) if brief_limit is None else max(0, brief_limit)
+        generated_brief_count = 0
+        if generate_briefs and effective_brief_limit > 0:
+            batch_size = min(effective_brief_limit, len(papers))
+            for i, p in enumerate(papers[:effective_brief_limit]):
                 brief, mb = await tool_paper_brief_generate(p)
                 p["brief_markdown"] = brief
+                generated_brief_count += 1
                 if i == 0:
-                    await _log(logger, "call_tool:paper_brief_generate", {**mb, "batch": f"1/{min(12, len(papers))}"})
+                    await _log(logger, "call_tool:paper_brief_generate", {**mb, "batch": f"1/{batch_size}"})
             if len(papers) > 1:
                 await _log(
                     logger,
                     "call_tool:paper_brief_generate",
-                    {"tool": "paper_brief_generate", "completed": min(12, len(papers))},
+                    {"tool": "paper_brief_generate", "completed": batch_size},
                 )
+            if batch_size:
+                tools_used.append("paper_brief_generate")
 
         # 持久化跟踪记录
         saved = await _save_tracked(db, subscription_id, papers)
@@ -138,22 +516,32 @@ async def run_tracker_workflow(
         if sub:
             sub.seen_arxiv_ids = new_seen
 
-        digest_type = "daily" if mode in ("daily", "fetch_only", "recommend") else mode
-        if mode == "trends":
-            digest_type = "trends"
-        elif mode == "weekly":
-            digest_type = "weekly"
+        digest_type = digest_type_for_mode(mode)
 
         digest_md = ""
         digest_id = None
         if mode != "fetch_only":
+            history_context = await _history_context(
+                db,
+                subscription_id,
+                {p["arxiv_id"] for p in papers if p.get("arxiv_id")},
+            )
             digest_md, m5 = await tool_digest_compose(
                 papers,
                 digest_type,
                 sub.name if sub else kw,
                 kw,
+                history_context=history_context,
             )
             await _log(logger, "call_tool:digest_compose", m5)
+            tools_used.append("digest_compose")
+            digest_md = digest_md + _traceability_markdown(
+                fetched_count=fetched_count,
+                deduped_count=deduped_count,
+                report_count=len(papers),
+                brief_count=generated_brief_count,
+                tools_used=tools_used,
+            )
 
             digest = Digest(
                 digest_type=digest_type,
@@ -161,30 +549,48 @@ async def run_tracker_workflow(
                 content_markdown=digest_md,
                 paper_ids=[p["arxiv_id"] for p in papers],
                 subscription_id=subscription_id,
+                task_id=task.id,
+                topic_key=topic_key or (tracker_run.topic_key if tracker_run else None),
+                run_date=run_date or (tracker_run.run_date if tracker_run else None),
+                period_key=run_period_key,
                 meta={
                     "topics": m4.get("topic_distribution"),
-                    "tools_used": [
-                        "arxiv_daily_fetch",
-                        "papers_dedupe",
-                        "library_recommend",
-                        "papers_rank_cluster",
-                        "paper_brief_generate",
-                        "digest_compose",
-                    ],
+                    "tools_used": tools_used,
                 },
             )
             db.add(digest)
             await db.flush()
             digest_id = digest.id
+            if tracker_run:
+                tracker_run.digest_id = digest_id
 
         task.status = TaskStatus.completed
+        if tracker_run:
+            tracker_run.status = TaskStatus.completed
+            tracker_run.error_message = None
+            tracker_run.finished_at = datetime.now()
         task.result = {
             "mode": mode,
             "papers": papers,
             "digest": digest_md,
             "digest_id": digest_id,
+            "tracker_run_id": tracker_run.id if tracker_run else None,
+            "topic_key": topic_key or (tracker_run.topic_key if tracker_run else None),
+            "run_date": (run_date.isoformat() if isinstance(run_date, date) else run_date)
+            or (tracker_run.run_date.isoformat() if tracker_run else None),
+            "period_key": run_period_key,
             "tracked_count": len(saved),
-            "tools": ["arxiv_daily_fetch", "papers_dedupe", "library_recommend", "papers_rank_cluster", "paper_brief_generate", "digest_compose"],
+            "fetched_count": fetched_count,
+            "deduped_count": len(papers),
+            "summary": {
+                "fetched_count": fetched_count,
+                "deduped_count": len(papers),
+                "tracked_count": len(saved),
+                "arxiv_fetch": m1,
+                "partial": bool(m1.get("partial")),
+                "partial_reason": m1.get("partial_reason"),
+            },
+            "tools": tools_used,
         }
         await db.commit()
         return task.result
@@ -192,6 +598,10 @@ async def run_tracker_workflow(
     except Exception as e:
         task.status = TaskStatus.failed
         task.error_message = str(e)
+        if tracker_run:
+            tracker_run.status = TaskStatus.failed
+            tracker_run.error_message = str(e)
+            tracker_run.finished_at = datetime.now()
         await db.commit()
         raise
 

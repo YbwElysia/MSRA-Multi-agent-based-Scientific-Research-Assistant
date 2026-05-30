@@ -58,17 +58,29 @@
             </div>
             <transition name="tree-expand">
               <div v-show="open.tracker" class="tree-children">
-                <a class="tree-child" :class="{ active: route.query.tab === 'subs' && isActive('/tracker') }"
-                   @click="$router.push('/tracker?tab=subs')">
-                  <span class="tree-line" />我的订阅
+                <a class="tree-child" :class="{ active: (route.query.tab === 'subscriptions' || route.query.tab === 'subs') && isActive('/tracker') }"
+                   @click="$router.push('/tracker?tab=subscriptions')">
+                  <span class="tree-line" />订阅管理
                 </a>
-                <a class="tree-child" :class="{ active: route.query.tab === 'briefs' && isActive('/tracker') || (!route.query.tab && isActive('/tracker')) }"
-                   @click="$router.push('/tracker?tab=briefs')">
-                  <span class="tree-line" />今日简报
+                <a class="tree-child" :class="{ active: (route.query.tab === 'daily' || route.query.tab === 'briefs' || !route.query.tab) && isActive('/tracker') }"
+                   @click="$router.push('/tracker?tab=daily')">
+                  <span class="tree-line" />日报
                 </a>
-                <a class="tree-child" :class="{ active: route.query.tab === 'digests' && isActive('/tracker') }"
-                   @click="$router.push('/tracker?tab=digests')">
-                  <span class="tree-line" />日报 / 周报
+                <a class="tree-child" :class="{ active: route.query.tab === 'weekly' && isActive('/tracker') }"
+                   @click="$router.push('/tracker?tab=weekly')">
+                  <span class="tree-line" />周报
+                </a>
+                <a class="tree-child" :class="{ active: route.query.tab === 'trends' && isActive('/tracker') }"
+                   @click="$router.push('/tracker?tab=trends')">
+                  <span class="tree-line" />趋势分析
+                </a>
+                <a class="tree-child" :class="{ active: (route.query.tab === 'fetch' || route.query.tab === 'fetch_only') && isActive('/tracker') }"
+                   @click="$router.push('/tracker?tab=fetch')">
+                  <span class="tree-line" />仅采集
+                </a>
+                <a class="tree-child" :class="{ active: route.query.tab === 'records' && isActive('/tracker') }"
+                   @click="$router.push('/tracker?tab=records')">
+                  <span class="tree-line" />生成记录
                 </a>
               </div>
             </transition>
