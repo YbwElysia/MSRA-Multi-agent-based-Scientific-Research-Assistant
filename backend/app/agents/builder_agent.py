@@ -44,16 +44,15 @@ _SLIDES_PROMPT = """你是学术汇报材料生成专家（BuilderAgent · 汇�
 }"""
 
 
-async def generate_code(implementation_notes: str, tool_context: str = "") -> str:
+async def generate_code(implementation_notes: str) -> str:
     """
     ybw [2026-05-23]: 根据实现要点生成代码框架，替代原 CodeGeneratorAgent。
     """
     llm = get_chat_llm()
     truncated = implementation_notes[:12000]
-    evidence = f"\n\nTool observations:\n{tool_context}" if tool_context else ""
     resp = await llm.ainvoke([
         SystemMessage(content=_CODE_PROMPT),
-        HumanMessage(content=f"实现要点：\n{truncated}{evidence}"),
+        HumanMessage(content=f"实现要点：\n{truncated}"),
     ])
     return resp.content or ""
 

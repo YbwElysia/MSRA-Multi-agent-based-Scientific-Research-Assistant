@@ -532,8 +532,26 @@ async function ask() {
   } finally { asking.value = false }
 }
 
-function dlPpt() {
-  window.open(`${api.defaults.baseURL}/artifacts/download/pptx/${paperId.value}`, '_blank')
+async function dlPpt() {
+  try {
+    const res = await api.get(`/artifacts/download/pptx/${paperId.value}`, { responseType: 'blob' })
+    const blob = new Blob([res.data], {
+      type: res.headers['content-type'] || 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    const safeTitle = (paper.value?.title || `paper_${paperId.value}`)
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .slice(0, 80)
+    a.href = url
+    a.download = `${safeTitle}_presentation.pptx`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || e?.message || 'PPT 下载失败，请先生成 PPT')
+  }
 }
 
 watch(paperId, async () => {
