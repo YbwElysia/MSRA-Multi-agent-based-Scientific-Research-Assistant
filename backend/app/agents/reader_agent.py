@@ -14,6 +14,11 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.llm import get_chat_llm
 
+_DIRECT_TEXT_LIMIT = 28000
+_CHUNK_SIZE = 12000
+_CHUNK_OVERLAP = 800
+_COMBINED_NOTES_LIMIT = 30000
+
 # ybw [2026-05-23]: 深度理解提示词（合并原 ANALYST_PROMPT）
 _UNDERSTAND_PROMPT = """你是科研文献深度理解专家（ReaderAgent · 理解模式）。
 基于论文内容进行科研导向的深度分析，需涵盖：
@@ -38,13 +43,67 @@ _EXTRACT_PROMPT = """你是论文复现要点提取专家（ReaderAgent · 提�
 
 输出 Markdown，含「实现要点清单」（checkboxes）和「复现难点提示」两个模块。"""
 
+
+def _split_text(text: str, chunk_size: int = _CHUNK_SIZE, overlap: int = _CHUNK_OVERLAP) -> list[str]:
+    """按字符窗口切分长论文，保留少量重叠避免段落边界信息丢失。"""
+    text = text or ""
+    if len(text) <= chunk_size:
+        return [text] if text else []
+
+    chunks: list[str] = []
+    start = 0
+    while start < len(text):
+        end = min(start + chunk_size, len(text))
+        chunks.append(text[start:end])
+        if end >= len(text):
+            break
+        start = max(end - overlap, 0)
+    return chunks
+
+
+async def _read_chunks(paper_text: str, task: str) -> str:
+    """
+    对长论文逐块阅读，生成中间笔记；最终理解/提取再基于这些笔记汇总。
+    这不是 RAG 检索，而是 map-reduce 式全文覆盖。
+    """
+    llm = get_chat_llm()
+    chunks = _split_text(paper_text)
+    notes: list[str] = []
+
+    for i, chunk in enumerate(chunks, start=1):
+        resp = await llm.ainvoke([
+            SystemMessage(content="你是论文分块阅读助手。请只基于当前片段提取信息，不要补充片段外内容。"),
+            HumanMessage(content=(
+                f"任务：{task}\n"
+                f"当前是第 {i}/{len(chunks)} 个论文片段。\n\n"
+                "请提取本片段中与任务相关的信息，保留章节、方法、公式、实验、数据集、结论等关键细节。\n\n"
+                f"论文片段：\n{chunk}"
+            )),
+        ])
+        notes.append(f"## 片段 {i}/{len(chunks)}\n{resp.content or ''}")
+
+    return "\n\n".join(notes)[:_COMBINED_NOTES_LIMIT]
+
+
 async def understand(paper_text: str, query: str = "请全面深度分析这篇论文") -> str:
     """
     ybw [2026-05-23]: 深度理解论文，替代原 AnalystAgent。
     返回结构化 Markdown 分析报告。
     """
     llm = get_chat_llm()
-    truncated = paper_text[:28000]
+    if len(paper_text) > _DIRECT_TEXT_LIMIT:
+        chunk_notes = await _read_chunks(paper_text, "全文理解")
+        resp = await llm.ainvoke([
+            SystemMessage(content=_UNDERSTAND_PROMPT),
+            HumanMessage(content=(
+                f"用户问题：{query}\n\n"
+                "下面是按论文顺序生成的分块阅读笔记，请综合所有片段，输出完整的结构化论文理解结果。\n\n"
+                f"{chunk_notes}"
+            )),
+        ])
+        return resp.content or ""
+
+    truncated = paper_text[:_DIRECT_TEXT_LIMIT]
     resp = await llm.ainvoke([
         SystemMessage(content=_UNDERSTAND_PROMPT),
         HumanMessage(content=f"用户问题：{query}\n\n论文内容：\n{truncated}"),
@@ -58,8 +117,20 @@ async def extract_implementation(paper_text: str, understanding: str = "") -> st
     understanding 为可选的前置理解摘要（由 understand() 生成）。
     """
     llm = get_chat_llm()
-    truncated = paper_text[:28000]
     context = f"论文理解摘要：\n{understanding[:4000]}\n\n" if understanding else ""
+    if len(paper_text) > _DIRECT_TEXT_LIMIT:
+        chunk_notes = await _read_chunks(paper_text, "实现要点提取")
+        resp = await llm.ainvoke([
+            SystemMessage(content=_EXTRACT_PROMPT),
+            HumanMessage(content=(
+                f"{context}"
+                "下面是按论文顺序生成的分块实现要点笔记，请综合所有片段，整理出完整复现信息。\n\n"
+                f"{chunk_notes}"
+            )),
+        ])
+        return resp.content or ""
+
+    truncated = paper_text[:_DIRECT_TEXT_LIMIT]
     resp = await llm.ainvoke([
         SystemMessage(content=_EXTRACT_PROMPT),
         HumanMessage(content=f"{context}论文全文：\n{truncated}"),
