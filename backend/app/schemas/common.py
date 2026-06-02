@@ -69,6 +69,10 @@ class PaperCategoryUpdate(BaseModel):
     category: str = Field(default="未分类", max_length=64)
 
 
+class PaperTitleUpdate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=512)
+
+
 class PaperNotesUpdate(BaseModel):
     user_notes: str = ""
 

@@ -38,7 +38,19 @@
 
     <el-table :data="pagedPapers" v-loading="loading" stripe class="paper-table">
       <el-table-column prop="id" label="ID" width="72" />
-      <el-table-column prop="title" label="标题" show-overflow-tooltip min-width="280" />
+      <el-table-column prop="title" label="标题" min-width="280">
+        <template #default="{ row }">
+          <el-input
+            v-model="row.title"
+            size="small"
+            class="title-editor"
+            :title="row.title"
+            @focus="rememberTitle(row)"
+            @blur="updateTitle(row)"
+            @keyup.enter="$event.target.blur()"
+          />
+        </template>
+      </el-table-column>
       <el-table-column prop="category" label="分类" width="170">
         <template #default="{ row }">
           <el-select
@@ -116,6 +128,7 @@ const searchKeyword = ref('')
 const categoryFilter = ref('')
 const currentPage = ref(1)
 const pageSize = ref(10)
+const titleSnapshots = new Map()
 
 const categories = computed(() => {
   const values = papers.value.map((paper) => paper.category || '未分类')
@@ -206,6 +219,34 @@ async function updateCategory(row, category) {
   }
 }
 
+function rememberTitle(row) {
+  titleSnapshots.set(row.id, row.title || '')
+}
+
+async function updateTitle(row) {
+  const previous = titleSnapshots.get(row.id) ?? row.title ?? ''
+  const nextTitle = String(row.title || '').trim()
+  titleSnapshots.delete(row.id)
+  if (!nextTitle) {
+    row.title = previous
+    ElMessage.warning('标题不能为空')
+    return
+  }
+  if (nextTitle === previous) {
+    row.title = nextTitle
+    return
+  }
+
+  row.title = nextTitle
+  try {
+    await api.patch(`/papers/${row.id}/title`, { title: nextTitle })
+    ElMessage.success('标题已更新')
+  } catch (e) {
+    row.title = previous
+    ElMessage.error(e?.message || '标题更新失败')
+  }
+}
+
 function openSource(row) {
   if (row.source !== 'upload') {
     ElMessage.warning('当前仅支持查看上传 PDF 的源文件')
@@ -269,6 +310,14 @@ onMounted(load)
 }
 .category-filter {
   width: 150px;
+}
+.title-editor {
+  max-width: 100%;
+}
+.title-editor :deep(.el-input__inner) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .result-count {
   color: var(--muted);
