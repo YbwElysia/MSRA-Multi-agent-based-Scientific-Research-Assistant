@@ -198,7 +198,7 @@ async def run_qa_task(
         from app.services.rag import get_paper_rag
 
         rag = get_paper_rag()
-        if paper.parsed_markdown:
+        if paper.parsed_markdown and not rag.has_current_index(paper.id, paper.parsed_markdown):
             rag.index_paper(paper.id, paper.parsed_markdown)
 
         await logger.log(

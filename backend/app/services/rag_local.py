@@ -1,6 +1,7 @@
 """轻量本地 RAG（JSON 索引）— 用于 exe 打包，不依赖 Chroma/Qdrant。"""
 
 import json
+import hashlib
 import math
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,10 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
+def _text_hash(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
 class LocalPaperRAG:
     def __init__(self):
         self.index_dir = get_data_dir() / "rag_index"
@@ -37,6 +42,19 @@ class LocalPaperRAG:
     def _path(self, paper_id: int) -> Path:
         return self.index_dir / f"paper_{paper_id}.json"
 
+    def has_current_index(self, paper_id: int, text: str) -> bool:
+        p = self._path(paper_id)
+        if not p.exists():
+            return False
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        chunks = data.get("chunks") or []
+        if not chunks:
+            return False
+        return data.get("text_hash") == _text_hash(text)
+
     def index_paper(self, paper_id: int, text: str) -> int:
         splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=120)
         chunks = splitter.split_text(text)
@@ -47,7 +65,7 @@ class LocalPaperRAG:
             vectors = self._get_embeddings().embed_documents(chunks)
         except Exception:
             vectors = []
-        payload = {"chunks": chunks, "vectors": vectors}
+        payload = {"chunks": chunks, "vectors": vectors, "text_hash": _text_hash(text)}
         self._path(paper_id).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         return len(chunks)
 
