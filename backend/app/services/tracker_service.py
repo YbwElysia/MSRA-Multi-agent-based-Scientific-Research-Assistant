@@ -29,6 +29,14 @@ BRIEF_LIMIT_BY_MODE = {
     "trends": 12,
 }
 
+MIN_REPORT_PAPERS_BY_MODE = {
+    "daily": 3,
+    "weekly": 8,
+    "trends": 8,
+    "recommend": 3,
+}
+
+
 def current_tracker_period(mode: str, today: date | None = None) -> tuple[date, str]:
     current = today or date.today()
     normalized_mode = normalize_tracker_mode(mode)
@@ -84,7 +92,6 @@ async def get_or_create_tracker_run(
     generate_briefs: bool = True,
     use_library_recommend: bool = True,
     trigger_type: str = "manual",
-    force_refresh: bool = False,
 ) -> tuple[TrackerRun, AgentTask, bool]:
     mode = normalize_tracker_mode(mode)
     run_date, period_key = current_tracker_period(mode)
@@ -99,7 +106,6 @@ async def get_or_create_tracker_run(
         "generate_briefs": generate_briefs,
         "use_library_recommend": use_library_recommend,
         "trigger_type": trigger_type,
-        "force_refresh": force_refresh,
         "topic_key": topic_key,
         "run_date": run_date.isoformat(),
         "period_key": period_key,
@@ -124,26 +130,6 @@ async def get_or_create_tracker_run(
     tracker_run = existing.scalar_one_or_none()
     if tracker_run:
         tracker_run.period_key = tracker_run.period_key or period_key
-        if force_refresh:
-            task = AgentTask(
-                task_type=f"tracker_{mode}_refresh",
-                status=TaskStatus.pending,
-                input_payload=payload,
-            )
-            db.add(task)
-            await db.flush()
-            tracker_run.task_id = task.id
-            tracker_run.status = TaskStatus.pending
-            tracker_run.input_payload = payload
-            tracker_run.error_message = None
-            tracker_run.trigger_type = trigger_type
-            tracker_run.started_at = None
-            tracker_run.finished_at = None
-            await db.commit()
-            await db.refresh(tracker_run)
-            await db.refresh(task)
-            return tracker_run, task, False
-
         if tracker_run.status == TaskStatus.failed:
             task = AgentTask(
                 task_type=f"tracker_{mode}",
@@ -409,7 +395,6 @@ async def run_tracker_workflow(
     generate_briefs: bool = True,
     use_library_recommend: bool = True,
     trigger_type: str = "manual",
-    force_refresh: bool = False,
 ) -> dict:
     """
     mode: daily | weekly | trends | fetch_only | recommend
@@ -423,7 +408,7 @@ async def run_tracker_workflow(
         tracker_run.period_key = tracker_run.period_key or run_period_key
         tracker_run.status = TaskStatus.running
         tracker_run.error_message = None
-        tracker_run.trigger_type = trigger_type if force_refresh else (tracker_run.trigger_type or trigger_type)
+        tracker_run.trigger_type = tracker_run.trigger_type or trigger_type
         tracker_run.started_at = tracker_run.started_at or datetime.now()
         tracker_run.finished_at = None
     task.status = TaskStatus.running
@@ -457,10 +442,10 @@ async def run_tracker_workflow(
         tools_used.append("arxiv_daily_fetch")
 
         # --- Tool 2: papers_dedupe ---
-        dedupe_seen = set() if force_refresh else (seen if mode in ("daily", "fetch_only", "recommend") else set())
+        dedupe_seen = seen if mode in ("daily", "fetch_only", "recommend") else set()
         papers, m2 = tool_papers_dedupe(papers, dedupe_seen, lib_arxiv)
         if mode in ("weekly", "trends"):
-            history_limit = max(max_results, 16)
+            history_limit = max(max_results, MIN_REPORT_PAPERS_BY_MODE.get(mode, 8) * 2)
             history_papers = await _recent_tracked_paper_dicts(db, subscription_id, limit=history_limit)
             papers = _merge_papers_by_arxiv_id(papers, history_papers, limit=max_results)
             m2 = {
@@ -520,6 +505,38 @@ async def run_tracker_workflow(
             return task.result
 
         # --- Tool 3: library_recommend (可选) ---
+        min_report_papers = MIN_REPORT_PAPERS_BY_MODE.get(mode, 3)
+        if deduped_count < min_report_papers:
+            error_message = (
+                f"{mode} 结果不足：目标拉取 {max_results} 篇，实际拉取 {fetched_count} 篇，"
+                f"去重后 {deduped_count} 篇，低于最低生成阈值 {min_report_papers} 篇。"
+                "请稍后重试或调整订阅检索短语。"
+            )
+            task.result = {
+                "mode": mode,
+                "papers": papers,
+                "digest": "",
+                "digest_id": None,
+                "tracker_run_id": tracker_run.id if tracker_run else None,
+                "topic_key": topic_key or (tracker_run.topic_key if tracker_run else None),
+                "run_date": (run_date.isoformat() if isinstance(run_date, date) else run_date)
+                or (tracker_run.run_date.isoformat() if tracker_run else None),
+                "period_key": run_period_key,
+                "tracked_count": 0,
+                "fetched_count": fetched_count,
+                "deduped_count": deduped_count,
+                "summary": {
+                    "fetched_count": fetched_count,
+                    "deduped_count": deduped_count,
+                    "tracked_count": 0,
+                    "arxiv_fetch": m1,
+                    "partial": True,
+                    "partial_reason": error_message,
+                },
+                "tools": tools_used,
+            }
+            raise ValueError(error_message)
+
         if use_library_recommend and mode in ("daily", "weekly", "recommend"):
             papers, m3 = await tool_library_recommend(papers, lib, top_k=max_results)
             tools_used.append("library_recommend")

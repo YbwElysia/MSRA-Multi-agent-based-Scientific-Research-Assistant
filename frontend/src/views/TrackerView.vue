@@ -13,15 +13,6 @@
         <el-button size="small" type="primary" :loading="isRunning(mode)" :disabled="!selectedSub" @click="run(mode)">
           {{ runButtonLabel }}
         </el-button>
-        <el-button
-          v-if="activeRun?.id"
-          size="small"
-          :loading="isRunning(mode)"
-          :disabled="!selectedSub || isRunning(mode)"
-          @click="refreshCurrentRun"
-        >
-          重新采集
-        </el-button>
       </div>
     </header>
 
@@ -204,7 +195,6 @@
         </el-select>
         <el-select v-model="recordFilters.trigger_type" placeholder="来源" clearable size="small">
           <el-option label="手动提交" value="manual" />
-          <el-option label="重新采集" value="manual_refresh" />
           <el-option label="自动计划" value="automation" />
         </el-select>
         <el-button size="small" type="primary" @click="searchRecords">查询</el-button>
@@ -225,7 +215,7 @@
           </template>
         </el-table-column>
         <el-table-column label="来源" width="100">
-          <template #default="{ row }">{{ triggerLabel(row.trigger_type) }}</template>
+          <template #default="{ row }">{{ row.trigger_type === 'automation' ? '自动计划' : '手动提交' }}</template>
         </el-table-column>
         <el-table-column label="提交时间" width="170">
           <template #default="{ row }">{{ formatTime(row.submitted_at) }}</template>
@@ -233,19 +223,9 @@
         <el-table-column label="结果" min-width="230" show-overflow-tooltip>
           <template #default="{ row }">{{ recordResultText(row) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="240" fixed="right">
+        <el-table-column label="操作" width="180" fixed="right">
           <template #default="{ row }">
             <el-button size="small" link type="primary" @click="openRecordDetail(row)">详情</el-button>
-            <el-button
-              v-if="row.subscription_id"
-              size="small"
-              link
-              type="warning"
-              :disabled="['pending', 'running'].includes(row.status)"
-              @click="refreshRun(row)"
-            >
-              重新采集
-            </el-button>
             <el-button v-if="row.subscription_id" size="small" link @click="goRecord(row)">
               {{ row.digest_id ? '查看结果' : '查看任务' }}
             </el-button>
@@ -325,14 +305,16 @@
         <PaperShowcase
           :papers="displayPapers"
           :empty-text="fetchEmptyText"
-          @copy="copyPaperLink"
+          @import="importPaper"
+          @open="open"
           @expand="expandedPaper = $event"
         />
         <div class="paper-section-label">最近论文池</div>
         <PaperShowcase
           :papers="feed"
           empty-text="当前订阅还没有保存过论文"
-          @copy="copyPaperLink"
+          @import="importPaper"
+          @open="open"
           @expand="expandedPaper = $event"
         />
       </template>
@@ -342,7 +324,8 @@
           v-else
           :papers="displayPapers"
           empty-text="暂无采集论文"
-          @copy="copyPaperLink"
+          @import="importPaper"
+          @open="open"
           @expand="expandedPaper = $event"
         />
       </template>
@@ -441,7 +424,7 @@
           <div><span>任务类型</span><strong>{{ recordDetail.record?.mode_label }}</strong></div>
           <div><span>状态</span><strong>{{ recordDetail.record?.status_label }}</strong></div>
           <div><span>订阅</span><strong>{{ recordDetail.record?.subscription_name || '-' }}</strong></div>
-          <div><span>来源</span><strong>{{ triggerLabel(recordDetail.record?.trigger_type) }}</strong></div>
+          <div><span>来源</span><strong>{{ recordDetail.record?.trigger_type === 'automation' ? '自动计划' : '手动提交' }}</strong></div>
           <div><span>提交时间</span><strong>{{ formatTime(recordDetail.record?.submitted_at) }}</strong></div>
           <div><span>开始时间</span><strong>{{ formatTime(recordDetail.record?.started_at) || '-' }}</strong></div>
           <div><span>结束时间</span><strong>{{ formatTime(recordDetail.record?.finished_at) || '-' }}</strong></div>
@@ -462,15 +445,6 @@
       </div>
       <template #footer>
         <el-button size="small" @click="recordDetailVisible = false">关闭</el-button>
-        <el-button
-          v-if="recordDetail?.record?.subscription_id"
-          size="small"
-          type="warning"
-          :disabled="['pending', 'running'].includes(recordDetail.record?.status)"
-          @click="refreshRun(recordDetail.record)"
-        >
-          重新采集
-        </el-button>
         <el-button v-if="recordDetail?.record?.subscription_id" size="small" type="primary" @click="goRecord(recordDetail.record)">
           查看对应页面
         </el-button>
@@ -496,13 +470,16 @@
               <div v-if="expandedPaper.brief_markdown" class="markdown-body" v-html="md(expandedPaper.brief_markdown)" />
               <p v-else class="modal-abstract">{{ expandedPaper.abstract }}</p>
               <div class="modal-actions">
-                <button class="modal-btn primary" :disabled="!paperLink(expandedPaper)" @click.stop="copyPaperLink(expandedPaper)">
-                  <el-icon :size="13"><CopyDocument /></el-icon> Copy link
+                <button class="modal-btn primary" @click.stop="importPaper(expandedPaper); expandedPaper = null">
+                  <el-icon :size="13"><DocumentAdd /></el-icon> 导入文献库
                 </button>
-              </div>
+                <button v-if="expandedPaper.pdf_url" class="modal-btn" @click.stop="open(expandedPaper.pdf_url)">
+                  <el-icon :size="13"><View /></el-icon> arXiv 查看
+                </button>
               </div>
             </div>
           </div>
+        </div>
       </transition>
     </teleport>
   </div>
@@ -512,7 +489,7 @@
 import { computed, defineComponent, h, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CopyDocument } from '@element-plus/icons-vue'
+import { DocumentAdd, View } from '@element-plus/icons-vue'
 import { marked } from 'marked'
 import api from '../api/client'
 
@@ -761,14 +738,6 @@ function statusLabel(status) {
   }[status] || status || '未生成'
 }
 
-function triggerLabel(triggerType) {
-  return {
-    automation: '自动计划',
-    manual_refresh: '重新采集',
-    manual: '手动提交',
-  }[triggerType] || '手动提交'
-}
-
 function fetchSummaryValue(key) {
   const value = fetchSummary.value?.[key]
   return value === undefined || value === null ? '-' : value
@@ -978,44 +947,6 @@ async function goRecord(row) {
   await router.push({ path: '/tracker', query: { tab } })
 }
 
-async function refreshRun(row) {
-  const target = row?.run || row?.record || row
-  const runId = target?.id
-  const subId = target?.subscription_id || selectedSub.value
-  const runMode = target?.mode || mode.value
-  if (!runId || !subId || !runMode) {
-    ElMessage.warning('没有可重新采集的记录')
-    return
-  }
-  if (isRunning(runMode, subId)) return
-
-  setRunningTask(subId, runMode, { taskId: null, status: 'pending' })
-  lastError.value = ''
-  try {
-    const { data } = await api.post(`/tracker/runs/${runId}/refresh`, null, { timeout: 600000 })
-    setRunningTask(subId, runMode, {
-      taskId: data.task_id,
-      status: data.data?.status || 'pending',
-      reused: false,
-    })
-    recordDetailVisible.value = false
-    if (section.value === 'records') await loadRecords()
-    if (selectedSub.value === subId && mode.value === runMode) await loadRunContext({ preserve: true })
-    ElMessage.info(`${modeLabel(runMode)}重新采集任务已启动`)
-    pollResults(data.task_id, runMode, subId)
-  } catch (e) {
-    clearRunningTask(subId, runMode)
-    lastError.value = formatApiError(e)
-    if (section.value === 'records') await loadRecords()
-    if (selectedSub.value === subId && mode.value === runMode) await loadRunContext({ preserve: true })
-    ElMessage.error(lastError.value)
-  }
-}
-
-function refreshCurrentRun() {
-  return refreshRun(activeRun.value)
-}
-
 function resetRunContext() {
   runContextRequestSeq += 1
   currentRunInfo.value = null
@@ -1162,7 +1093,6 @@ async function pollResults(taskId, runMode, subId, attempts = 120) {
         lastError.value = task.error_message || '任务失败'
         setRunningTask(subId, runMode, { taskId, status: task.status, error: task.error_message || '' })
         if (selectedSub.value === subId && mode.value === runMode) await loadRunContext({ preserve: true })
-        if (section.value === 'records') await loadRecords()
         clearRunningTask(subId, runMode)
         return
       }
@@ -1170,7 +1100,6 @@ async function pollResults(taskId, runMode, subId, attempts = 120) {
         setRunningTask(subId, runMode, { taskId, status: task.status })
         selectedHistory.value = null
         if (selectedSub.value === subId && mode.value === runMode) await loadRunContext({ preserve: true })
-        if (section.value === 'records') await loadRecords()
         clearRunningTask(subId, runMode)
         if (runMode !== 'fetch_only') setModeView(runMode, 'report')
         ElMessage.success(`${modeLabel(runMode)}已完成`)
@@ -1179,7 +1108,6 @@ async function pollResults(taskId, runMode, subId, attempts = 120) {
       if (task.status === 'pending' || task.status === 'running') {
         setRunningTask(subId, runMode, { taskId, status: task.status })
         if (selectedSub.value === subId && mode.value === runMode) await loadRunContext({ preserve: true })
-        if (section.value === 'records') await loadRecords()
       }
     } catch { /* ignore transient polling failures */ }
   }
@@ -1293,35 +1221,17 @@ async function run(runMode) {
   }
 }
 
-function paperLink(p) {
-  if (p?.arxiv_id) return `https://arxiv.org/abs/${p.arxiv_id}`
-  return p?.pdf_url || ''
+async function importPaper(p) {
+  try {
+    await api.post('/papers/from-arxiv', null, { params: { arxiv_id: p.arxiv_id } })
+    ElMessage.success('已导入文献库')
+  } catch (e) {
+    ElMessage.error(`导入失败：${formatApiError(e)}`)
+  }
 }
 
-async function copyPaperLink(p) {
-  const url = paperLink(p)
-  if (!url) {
-    ElMessage.warning('No paper link to copy')
-    return
-  }
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(url)
-    } else {
-      const textarea = document.createElement('textarea')
-      textarea.value = url
-      textarea.setAttribute('readonly', '')
-      textarea.style.position = 'fixed'
-      textarea.style.opacity = '0'
-      document.body.appendChild(textarea)
-      textarea.select()
-      document.execCommand('copy')
-      document.body.removeChild(textarea)
-    }
-    ElMessage.success('Link copied')
-  } catch {
-    ElMessage.error('Copy failed; please copy manually')
-  }
+function open(url) {
+  window.open(url, '_blank')
 }
 
 watch(selectedSub, () => {
@@ -1367,7 +1277,7 @@ const PaperShowcase = defineComponent({
     papers: { type: Array, required: true },
     emptyText: { type: String, default: '暂无论文' },
   },
-  emits: ['copy', 'expand'],
+  emits: ['import', 'open', 'expand'],
   setup(props, { emit }) {
     return () => props.papers.length
       ? h('div', { class: 'paper-showcase' }, [
@@ -1406,7 +1316,8 @@ const PaperShowcase = defineComponent({
               h('em', p.relevance_score ? `${(p.relevance_score * 100).toFixed(0)}%` : '--'),
             ]),
             h('div', { class: 'pc-actions' }, [
-              h('button', { disabled: !paperLink(p), onClick: () => emit('copy', p) }, 'Copy link'),
+              h('button', { onClick: () => emit('import', p) }, '导入'),
+              p.pdf_url ? h('button', { onClick: () => emit('open', p.pdf_url) }, 'PDF') : null,
             ]),
           ]),
         ]))),
@@ -1418,7 +1329,8 @@ const PaperShowcase = defineComponent({
               h('span', `${shortAuthors(p.authors)}${p.arxiv_id ? ` · ${p.arxiv_id}` : ''} · ${p.brief_markdown ? '已生成简报' : '摘要'}`),
             ]),
             h('div', { class: 'paper-row-actions', onClick: e => e.stopPropagation() }, [
-              h('button', { disabled: !paperLink(p), onClick: () => emit('copy', p) }, 'Copy link'),
+              h('button', { onClick: () => emit('import', p) }, '导入'),
+              p.pdf_url ? h('button', { onClick: () => emit('open', p.pdf_url) }, 'PDF') : null,
             ]),
           ])),
         ]) : null,

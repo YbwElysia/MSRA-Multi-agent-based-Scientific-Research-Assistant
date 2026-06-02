@@ -1,6 +1,5 @@
 """arXiv open data access for frontier paper collection."""
 
-import re
 import time
 import xml.etree.ElementTree as ET
 from http.client import IncompleteRead
@@ -18,51 +17,20 @@ ARXIV_MAX_BATCHES = 3
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 ARXIV_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
-TERM_SPLIT_RE = re.compile(r"[,，;\n\r]+")
-FORBIDDEN_QUERY_RE = re.compile(r"\b(AND|OR|NOT|cat)\b|[()\"']", re.IGNORECASE)
 
 _arxiv_request_lock = Lock()
 _last_arxiv_request_finished_at = 0.0
 
 
-def _clean_term(value: str) -> str:
-    term = FORBIDDEN_QUERY_RE.sub(" ", str(value or ""))
-    term = " ".join(term.strip().split())
-    return term[:80].strip(" ,，;")
-
-
-def split_query_terms(query: str) -> list[str]:
-    raw = (query or "").strip()
-    if not raw:
-        return ["all"]
-    if raw.lower().startswith("id:"):
-        return [raw]
-    terms = [_clean_term(part) for part in TERM_SPLIT_RE.split(raw)]
-    terms = [term for term in terms if term]
-    return terms[:2] or ["all"]
-
-
 def format_arxiv_query(keywords: str) -> str:
-    """Return clean comma-separated search phrases for display and metadata."""
-    terms = split_query_terms(keywords)
-    if len(terms) == 1 and terms[0].lower().startswith("id:"):
-        return terms[0]
-    return ", ".join(terms)
-
-
-def build_arxiv_search_query(search_query: str) -> str:
-    terms = split_query_terms(search_query)
-    if len(terms) == 1 and terms[0].lower().startswith("id:"):
-        return terms[0]
-    if terms == ["all"]:
+    """Build a plain, broad arXiv query without boolean operators."""
+    raw = (keywords or "").strip()
+    if raw.lower().startswith("id:"):
+        return raw
+    parts = [k.strip() for k in raw.replace("，", ",").split(",") if k.strip()]
+    if not parts:
         return "all"
-    clauses = []
-    for term in terms:
-        if " " in term:
-            clauses.append(f'all:"{term}"')
-        else:
-            clauses.append(f"all:{term}")
-    return " OR ".join(clauses)
+    return " ".join(parts)
 
 
 def _is_arxiv_rate_limit_error(exc: Exception) -> bool:
@@ -151,7 +119,7 @@ def _fetch_with_httpx(
     if search_query.lower().startswith("id:"):
         params["id_list"] = search_query[3:].strip()
     else:
-        params["search_query"] = build_arxiv_search_query(search_query)
+        params["search_query"] = "all" if search_query == "all" else f"all:{search_query}"
 
     try:
         with httpx.Client(
@@ -230,11 +198,10 @@ def _fetch_batch_with_fallback(term: str, limit: int, start: int, enforce_interv
 
 
 def fetch_arxiv_papers_with_meta(query: str, max_results: int = 10, category: str | None = None) -> tuple[list[dict], dict]:
-    """Fetch arXiv papers with a backend-built OR query and stable 5-item pages."""
+    """Fetch arXiv papers in stable 5-item batches and return execution metadata."""
     max_results = max(1, min(max_results, 50))
-    clean_query = format_arxiv_query(query)
-    arxiv_query = build_arxiv_search_query(clean_query)
-    is_id_query = clean_query.lower().startswith("id:")
+    term = format_arxiv_query(query)
+    is_id_query = term.lower().startswith("id:")
     batch_size = max_results if is_id_query else ARXIV_BATCH_SIZE
     max_batches = 1 if is_id_query else min(ARXIV_MAX_BATCHES, ceil(max_results / ARXIV_BATCH_SIZE))
 
@@ -254,11 +221,11 @@ def fetch_arxiv_papers_with_meta(query: str, max_results: int = 10, category: st
         enforce_interval = index > 0
         batches_attempted += 1
         try:
-            batch, fallback_note = _fetch_batch_with_fallback(clean_query, limit, start, enforce_interval)
+            batch, fallback_note = _fetch_batch_with_fallback(term, limit, start, enforce_interval)
             if fallback_note:
                 fallback_notes.append(f"第 {index + 1} 批：{fallback_note}")
             # Rollback path:
-            # search = arxiv.Search(query=arxiv_query, max_results=limit, sort_by=arxiv.SortCriterion.SubmittedDate)
+            # search = arxiv.Search(query=term, max_results=limit, sort_by=arxiv.SortCriterion.SubmittedDate)
             # batch = _fetch_with_arxiv_package_legacy(search, limit, enforce_interval=enforce_interval)
         except Exception as exc:
             stopped_reason = f"第 {index + 1} 批 arXiv 拉取失败: {exc}"
@@ -282,9 +249,7 @@ def fetch_arxiv_papers_with_meta(query: str, max_results: int = 10, category: st
         meta = {
             "requested": max_results,
             "fetched": len(papers),
-            "query": clean_query,
-            "arxiv_query": arxiv_query,
-            "terms": split_query_terms(clean_query),
+            "query": term,
             "batch_size": batch_size,
             "batch_interval_seconds": MIN_ARXIV_INTERVAL_SECONDS,
             "batches_attempted": batches_attempted,
@@ -313,7 +278,7 @@ def fetch_arxiv_papers_single_request_legacy(
     """Legacy single-request implementation kept for rollback."""
     q = format_arxiv_query(query) if query.strip() else "all"
     max_results = max(1, min(max_results, 50))
-    search = arxiv.Search(query=build_arxiv_search_query(q), max_results=max_results, sort_by=arxiv.SortCriterion.SubmittedDate)
+    search = arxiv.Search(query=q, max_results=max_results, sort_by=arxiv.SortCriterion.SubmittedDate)
     try:
         return _fetch_with_httpx(q, max_results)
         # Rollback path:
