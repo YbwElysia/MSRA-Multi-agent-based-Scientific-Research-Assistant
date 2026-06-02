@@ -150,7 +150,7 @@ async def delete_subscription(sub_id: int, db: AsyncSession = Depends(get_db)):
 
 
 def _limits_for_mode(sub: Subscription, mode: str) -> tuple[int, int]:
-    if mode == "weekly":
+    if mode in ("weekly", "trends"):
         return sub.weekly_fetch_limit or 15, sub.weekly_brief_limit or 4
     return sub.daily_fetch_limit or 5, sub.daily_brief_limit or 2
 

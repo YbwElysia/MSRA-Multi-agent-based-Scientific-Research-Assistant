@@ -1,13 +1,14 @@
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session, get_db
-from app.models.entities import AgentTask, Digest, Subscription, TrackedPaper, TrackerRun
+from app.models.entities import AgentTask, Digest, Subscription, TaskStatus, TrackedPaper, TrackerRun
 from app.schemas.common import MessageResponse
+from app.services.subscription_strategy import subscription_search_query
 from app.services.tracker_service import (
     current_tracker_period,
     get_or_create_tracker_run,
@@ -70,6 +71,12 @@ def _task_out(task: AgentTask | None) -> dict | None:
         "created_at": task.created_at,
         "updated_at": task.updated_at,
     }
+
+
+def _limits_for_mode(sub: Subscription, mode: str) -> tuple[int, int]:
+    if mode in ("weekly", "trends"):
+        return sub.weekly_fetch_limit or 15, sub.weekly_brief_limit or 4
+    return sub.daily_fetch_limit or 5, sub.daily_brief_limit or 2
 
 
 def _run_out(run: TrackerRun | None) -> dict | None:
@@ -386,6 +393,73 @@ async def get_run_history(
     for run in result.scalars().all():
         items.append(await _run_detail(db, run))
     return items
+
+
+@router.post("/runs/{run_id}/refresh", response_model=MessageResponse)
+async def refresh_tracker_run(
+    run_id: int,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    run = await db.get(TrackerRun, run_id)
+    if not run:
+        raise HTTPException(404, "任务记录不存在")
+    if not run.subscription_id:
+        raise HTTPException(400, "仅支持刷新订阅任务")
+    sub = await db.get(Subscription, run.subscription_id)
+    if not sub or sub.deleted_at:
+        raise HTTPException(404, "订阅不存在")
+
+    fetch_limit, brief_limit = _limits_for_mode(sub, run.mode)
+    run_kwargs = {
+        "mode": run.mode,
+        "subscription_id": sub.id,
+        "keywords": subscription_search_query(sub),
+        "arxiv_category": sub.arxiv_category,
+        "max_results": fetch_limit,
+        "brief_limit": brief_limit,
+        "generate_briefs": True,
+        "use_library_recommend": True,
+        "trigger_type": "manual_refresh",
+        "force_refresh": True,
+    }
+    payload = {
+        **run_kwargs,
+        "topic_key": run.topic_key,
+        "run_date": run.run_date.isoformat(),
+        "period_key": run.period_key or run.run_date.isoformat(),
+    }
+    task = AgentTask(
+        task_type=f"tracker_{run.mode}_refresh",
+        status=TaskStatus.pending,
+        input_payload=payload,
+    )
+    db.add(task)
+    await db.flush()
+    run.task_id = task.id
+    run.status = TaskStatus.pending
+    run.input_payload = payload
+    run.error_message = None
+    run.trigger_type = "manual_refresh"
+    run.started_at = None
+    run.finished_at = None
+    await db.commit()
+    await db.refresh(run)
+    await db.refresh(task)
+
+    payload = {
+        **(task.input_payload or payload),
+        "tracker_run_id": run.id,
+        "topic_key": run.topic_key,
+        "run_date": run.run_date,
+        "period_key": run.period_key,
+    }
+    background_tasks.add_task(_run_bg, task.id, payload)
+    return MessageResponse(
+        message="重新采集任务已排队",
+        task_id=task.id,
+        data=_run_response_data(run, task, False),
+    )
 
 
 @router.get("/runs/{run_id}")
