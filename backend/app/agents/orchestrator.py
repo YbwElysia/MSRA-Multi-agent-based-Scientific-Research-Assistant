@@ -148,6 +148,13 @@ def _default_handoff_message(intent: tuple[str, str] | None) -> str:
     return f"这个任务更适合 **{name}**（{task}）。正在把对话交给他，请稍候…"
 
 
+def _may_need_paper_context(user_message: str) -> bool:
+    intent = main_agent.detect_intent(user_message)
+    if intent:
+        return intent[0] in ("reader", "builder")
+    return bool(re.search(r"(论文|文献|这篇|该论文|PPT|幻灯片|汇报|代码|复现|实现|RAG)", user_message, re.I))
+
+
 @dataclass
 class TurnResult:
     handoff_notice: str | None
@@ -205,8 +212,12 @@ async def handle_conversation_turn(
             handoff_meta=conv.handoff_meta if still_active else None,
         )
 
-    # 本地论文任务先显式调用 search_papers 工具，判断是否已有可用候选。
-    lib_match = bool(await search_papers_tool(db, user_message, limit=5)) if not conv.paper_id else False
+    # 只有 Reader/Builder 这类需要论文上下文的请求，才预查文献库。
+    lib_match = (
+        bool(await search_papers_tool(db, user_message, limit=5))
+        if not conv.paper_id and _may_need_paper_context(user_message)
+        else False
+    )
     plan = await plan_route(
         user_message,
         history,

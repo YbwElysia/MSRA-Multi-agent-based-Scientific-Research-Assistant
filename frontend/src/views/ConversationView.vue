@@ -140,7 +140,7 @@
             <span v-else>MainAgent 协调各专家</span>
             · 说「返回主助手」可交回 Main
           </template>
-          <template v-else>点击左侧 + 或侧栏「新建对话」开始</template>
+          <template v-else>点击左侧 + 开始新对话，或从左侧历史中继续</template>
         </p>
       </div>
     </div>
@@ -232,7 +232,7 @@ async function loadMessages(id) {
   }
 }
 
-// ybw [2026-05-27]: 仅用户点击「+」/侧栏「新建对话」/空态快捷问题 chip 时创建
+// ybw [2026-05-27]: 仅用户点击「+」或空态快捷问题 chip 时创建
 async function newConversation() {
   if (creating.value) return
   creating.value = true
@@ -279,7 +279,7 @@ async function sendMessage() {
   const text = inputText.value.trim()
   if (!text || loading.value) return
   if (!currentId.value) {
-    ElMessage.info('请先点击左侧 + 或侧栏「新建对话」')
+    ElMessage.info('请先点击左侧 + 新建对话，或选择历史对话')
     return
   }
 

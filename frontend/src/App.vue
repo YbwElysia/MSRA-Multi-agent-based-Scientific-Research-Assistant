@@ -43,10 +43,10 @@
           <span>首页</span>
         </a>
 
-        <!-- ── 新建对话（MainAgent 入口）── -->
-        <button class="new-chat-btn" @click="startNewChat">
+        <!-- ── 对话（MainAgent 入口）── -->
+        <button class="new-chat-btn" @click="$router.push('/conversations')">
           <el-icon :size="14"><EditPen /></el-icon>
-          <span>新建对话</span>
+          <span>对话</span>
         </button>
 
         <!-- ── 树形导航 ── -->
@@ -287,16 +287,6 @@ async function loadRecentPapers() {
     recentPapers.value = (res.data || []).slice(0, 5)
   } catch {
     recentPapers.value = []
-  }
-}
-
-// ybw [2026-05-23]: 新建对话：先调 API 创建，再跳转到该对话
-async function startNewChat() {
-  try {
-    const res = await api.post('/conversations', { title: '新对话' })
-    router.push(`/conversations/${res.data.id}`)
-  } catch {
-    router.push('/conversations')
   }
 }
 

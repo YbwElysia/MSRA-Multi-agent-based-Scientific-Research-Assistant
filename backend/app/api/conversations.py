@@ -85,14 +85,14 @@ async def _paper_context(
 ) -> tuple[str | None, str | None]:
     """优先请求体，其次会话绑定的 paper_id。"""
     if body.paper_text and body.paper_text.strip():
-        return body.paper_text.strip(), body.paper_title
+        return body.paper_text.strip(), (body.paper_title or "临时论文")
     if not conv.paper_id:
         return None, body.paper_title
     paper = await db.get(Paper, conv.paper_id)
     if not paper:
         return None, body.paper_title
     text = (paper.parsed_markdown or paper.abstract or "").strip()
-    return (text or None), (body.paper_title or paper.title)
+    return (text or None), paper.title
 
 
 @router.post("", response_model=ConversationSummary, status_code=201)

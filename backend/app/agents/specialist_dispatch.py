@@ -16,6 +16,7 @@ from app.agents.paper_resolve import resolve_paper_for_conversation
 from app.models.entities import AgentTask, Artifact, Conversation, Digest, Paper, Subscription, TaskStatus
 from app.services.pipeline import run_qa_task
 from app.services.ppt_export import export_pptx
+from app.services.subscription_strategy import subscription_search_query
 from app.services.tracker_service import (
     current_tracker_period,
     get_or_create_tracker_run,
@@ -42,6 +43,14 @@ AGENT_DISPLAY: dict[tuple[str, str], str] = {
 _ARXIV_RE = re.compile(r"(?:arxiv[:\s/]*)?(\d{4}\.\d{4,5})(?:v\d+)?", re.IGNORECASE)
 _FRESH_RUN_RE = re.compile(r"(生成|更新|重新|拉取|刷新|跑一下|制作|编写|触发|再来)")
 _SUB_QUERY_STOP_RE = re.compile(r"(今天|今日|日报|周报|热点|趋势|前沿|生成|给我|一份|报告|简报|分析|刷新|重新|拉取)")
+_SUB_MATCH_THRESHOLD = 35
+_TRACKER_TOPIC_PRESETS = [
+    (re.compile(r"(大模型|LLM|large language model)", re.I), "大模型", "large language models, LLM"),
+    (re.compile(r"(多模态|multimodal|vision language)", re.I), "多模态", "multimodal large language models, vision language models"),
+    (re.compile(r"(智能体|agent|agents|multi-agent)", re.I), "智能体", "LLM agents, multi-agent systems"),
+    (re.compile(r"(RAG|检索增强)", re.I), "RAG", "retrieval augmented generation, RAG"),
+    (re.compile(r"(微调|finetun|LoRA|lora)", re.I), "微调", "language model fine tuning, LoRA"),
+]
 
 
 def display_name(intent: tuple[str, str]) -> str:
@@ -110,6 +119,44 @@ def _subscription_match_score(sub: Subscription, message: str) -> int:
     return score
 
 
+def _tracker_topic_from_message(message: str) -> tuple[str, str]:
+    text = (message or "").strip()
+    for pattern, name, query in _TRACKER_TOPIC_PRESETS:
+        if pattern.search(text):
+            return name, query
+
+    cleaned = _SUB_QUERY_STOP_RE.sub(" ", text)
+    tokens = [t for t in re.findall(r"[A-Za-z][A-Za-z0-9_-]{1,40}|[\u4e00-\u9fff]{2,12}", cleaned) if t]
+    topic = tokens[0] if tokens else "大模型"
+    return topic, topic
+
+
+async def _create_tracker_subscription(db: AsyncSession, message: str) -> Subscription:
+    name, search_query = _tracker_topic_from_message(message)
+    sub = Subscription(
+        name=name,
+        keywords=search_query,
+        user_query=name,
+        search_query=search_query,
+        query_strategy={
+            "status": "auto_created_from_chat",
+            "intent": name,
+            "include_terms": [x.strip() for x in search_query.split(",") if x.strip()],
+            "arxiv_query": search_query,
+        },
+        arxiv_category="cs",
+        arxiv_category_label="计算机科学(Computer Science)",
+        is_active=True,
+        daily_fetch_limit=10,
+        daily_brief_limit=5,
+        weekly_fetch_limit=20,
+        weekly_brief_limit=8,
+    )
+    db.add(sub)
+    await db.flush()
+    return sub
+
+
 async def _pick_subscription(db: AsyncSession, message: str) -> tuple[int | None, str, str | None, str]:
     r = await db.execute(
         select(Subscription)
@@ -121,19 +168,20 @@ async def _pick_subscription(db: AsyncSession, message: str) -> tuple[int | None
     )
     subs = list(r.scalars().all())
     if not subs:
-        return None, "LLM, agent, RAG", None, "默认关键词"
+        s = await _create_tracker_subscription(db, message)
+        return s.id, subscription_search_query(s), s.arxiv_category, s.name
 
     for s in subs:
         if s.name and s.name in message:
-            return s.id, s.keywords, s.arxiv_category, s.name or s.user_query or "未命名订阅"
+            return s.id, subscription_search_query(s), s.arxiv_category, s.name or s.user_query or "未命名订阅"
 
     ranked = sorted(((_subscription_match_score(s, message), s) for s in subs), key=lambda x: x[0], reverse=True)
-    if ranked and ranked[0][0] > 0:
+    if ranked and ranked[0][0] >= _SUB_MATCH_THRESHOLD:
         s = ranked[0][1]
-        return s.id, s.keywords, s.arxiv_category, s.name or s.user_query or "未命名订阅"
+        return s.id, subscription_search_query(s), s.arxiv_category, s.name or s.user_query or "未命名订阅"
 
-    s = subs[0]
-    return s.id, s.keywords, s.arxiv_category, s.name or s.user_query or "未命名订阅"
+    s = await _create_tracker_subscription(db, message)
+    return s.id, subscription_search_query(s), s.arxiv_category, s.name
 
 
 async def _current_period_digest(
@@ -159,6 +207,21 @@ async def _current_period_digest(
     return r.scalar_one_or_none()
 
 
+async def _tracker_limits_for_subscription(
+    db: AsyncSession,
+    subscription_id: int | None,
+    mode: str,
+) -> tuple[int, int | None]:
+    if not subscription_id:
+        return 20, None
+    sub = await db.get(Subscription, subscription_id)
+    if not sub:
+        return 20, None
+    if mode in ("weekly", "trends"):
+        return sub.weekly_fetch_limit or 20, sub.weekly_brief_limit or 8
+    return sub.daily_fetch_limit or 10, sub.daily_brief_limit or 5
+
+
 async def _latest_digest(db: AsyncSession, digest_type: str, subscription_id: int | None) -> Digest | None:
     q = select(Digest).where(Digest.digest_type == digest_type).order_by(Digest.created_at.desc()).limit(1)
     if subscription_id is not None:
@@ -176,6 +239,7 @@ async def _run_tracker(
     sub_id, keywords, arxiv_cat, sub_name = await _pick_subscription(db, message)
     digest_type = {"daily": "daily", "weekly": "weekly", "trends": "trends", "fetch_only": "daily"}.get(mode, "daily")
     _, period_key = current_tracker_period(mode)
+    max_results, brief_limit = await _tracker_limits_for_subscription(db, sub_id, mode)
 
     tracker_run, task, reused = await get_or_create_tracker_run(
         db,
@@ -183,8 +247,10 @@ async def _run_tracker(
         subscription_id=sub_id,
         keywords=keywords,
         arxiv_category=arxiv_cat,
-        max_results=20,
+        max_results=max_results,
+        brief_limit=brief_limit,
         generate_briefs=mode != "fetch_only",
+        force_refresh=wants_fresh_run(message),
     )
 
     if mode != "fetch_only" and not wants_fresh_run(message):
@@ -231,6 +297,7 @@ async def _run_tracker(
         "topic_key": tracker_run.topic_key,
         "run_date": tracker_run.run_date,
         "period_key": tracker_run.period_key,
+        "force_refresh": wants_fresh_run(message),
     }
 
     if reused and task.status == TaskStatus.completed and isinstance(task.result, dict):
@@ -313,9 +380,16 @@ async def execute_specialist(
 ) -> tuple[str, str, dict]:
     """执行专家任务，返回 (reply, agent_display_name, meta)。"""
     agent, action = intent
-    paper, resolve_err = await _resolve_paper(db, conv, user_message)
-    body = await _paper_body(paper, paper_text)
-    title = paper_title or (paper.title if paper else "")
+    has_inline_paper = bool(paper_text and paper_text.strip())
+    if has_inline_paper:
+        paper = None
+        resolve_err = None
+        body = paper_text.strip()
+        title = paper_title or "临时论文"
+    else:
+        paper, resolve_err = await _resolve_paper(db, conv, user_message)
+        body = await _paper_body(paper, None)
+        title = paper.title if paper else (paper_title or "")
 
     if resolve_err:
         return resolve_err, "MainAgent", {"intent": intent, "error": "paper_resolve_failed"}

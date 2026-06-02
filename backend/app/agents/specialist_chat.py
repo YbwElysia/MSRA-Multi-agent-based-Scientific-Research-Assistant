@@ -62,7 +62,8 @@ async def specialist_followup(
         stored = (conv.handoff_meta or {}).get("intent")
         stored_tuple = tuple(stored) if isinstance(stored, list) and len(stored) == 2 else None
         rerun = (
-            wants_fresh_run(user_message)
+            active == "TrackerAgent"
+            or wants_fresh_run(user_message)
             or wants_export_pptx(user_message)
             or stored_tuple is None
             or intent != stored_tuple
