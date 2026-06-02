@@ -94,6 +94,22 @@ async def _load_existing_artifacts(db: AsyncSession, paper_id: int) -> dict:
     return existing
 
 
+async def _load_recent_qa_history(db: AsyncSession, paper_id: int, limit: int = 5) -> list[dict[str, str]]:
+    result = await db.execute(
+        select(Artifact)
+        .where(Artifact.paper_id == paper_id, Artifact.artifact_type == "qa")
+        .order_by(Artifact.created_at.desc())
+        .limit(limit)
+    )
+    artifacts = list(result.scalars().all())
+    history: list[dict[str, str]] = []
+    for artifact in reversed(artifacts):
+        meta = artifact.meta or {}
+        question = str(meta.get("question") or artifact.title.replace("问答:", "", 1).strip())
+        history.append({"question": question, "answer": artifact.content or ""})
+    return history
+
+
 async def run_full_pipeline(
     db: AsyncSession,
     task: AgentTask,
@@ -208,7 +224,8 @@ async def run_qa_task(
             tool_calls={"engine": "local_json", "embedding": "openai"},
         )
 
-        answer, hits = await rag.answer_with_rag(paper.id, question, paper.title)
+        history = await _load_recent_qa_history(db, paper.id)
+        answer, hits = await rag.answer_with_rag(paper.id, question, paper.title, history=history)
         if not await _paper_exists(db, paper.id) or not await _task_exists(db, task.id):
             await db.rollback()
             return {}
@@ -217,7 +234,7 @@ async def run_qa_task(
             "AnalystAgent",
             "rag_answer",
             output_summary=answer[:500],
-            tool_calls={"chunks_used": len(hits)},
+            tool_calls={"chunks_used": len(hits), "history_turns": len(history)},
         )
 
         db.add(
