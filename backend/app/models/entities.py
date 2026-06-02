@@ -220,6 +220,9 @@ class Conversation(Base):
     title: Mapped[str] = mapped_column(String(256), default="新对话")
     # 关联的论文（可选，RAG 上下文用）
     paper_id: Mapped[int | None] = mapped_column(ForeignKey("papers.id"), nullable=True)
+    # ybw [2026-05-27]: Orchestrator + Handoff — 当前接管会话的专家 Agent
+    active_agent: Mapped[str] = mapped_column(String(64), default="MainAgent")
+    handoff_meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

@@ -95,6 +95,21 @@ MainAgent（PM，全局对话）
 - 点击卡片 → Teleport 弹出 Modal，背景 `backdrop-filter: blur(10px)` 虚化
 - Modal 含 180px 彩色大封面、完整摘要/简报、操作按钮、入场动画
 
+### [v2.6] 2026-05-27 — Orchestrator + Handoff 对话调度（ybw）
+
+**架构**：MainAgent 用 LLM JSON 选专家 → 可见交接语 → 专家真实执行任务并接管会话（`active_agent`），用户可说「返回主助手」释放。
+
+| 文件 | 操作 | 说明 |
+|------|------|------|
+| `backend/app/agents/orchestrator.py` | **新建** | `plan_route` + `handle_conversation_turn` |
+| `backend/app/agents/specialist_dispatch.py` | **新建** | 真调 Tracker/Reader/Builder/Librarian（对齐 `tracker_service`） |
+| `backend/app/agents/specialist_chat.py` | **新建** | Handoff 后专家续聊、跨域提示、刷新 Tracker |
+| `backend/app/api/conversations.py` | **重写** | 交接消息双气泡、`active_agent` / `handoff_meta` |
+| `backend/app/models/entities.py` | **更新** | `Conversation.active_agent`、`handoff_meta` |
+| `backend/app/core/migrate.py` | **更新** | SQLite 补列迁移 |
+| `backend/app/agents/main_agent.py` | **更新** | Tracker 意图关键词（LLM 失败回退） |
+| `frontend/src/views/ConversationView.vue` | **更新** | 交接气泡、当前主控 Agent 提示 |
+
 ### [v2.4] 2026-05-23 — TrackerView 卡片布局 + 滚动 bug 修复（ybw）
 
 **`frontend/src/views/TrackerView.vue`**（布局与滚动修复）

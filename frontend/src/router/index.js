@@ -1,5 +1,6 @@
 // ybw [2026-05-23]: 新增对话路由 /conversations，对应 MainAgent 对话界面
-import { createRouter, createWebHistory } from 'vue-router'
+// ybw [2026-05-27]: Electron file:// 下使用 hash 路由，保证启动落在首页 /
+import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router'
 
 const routes = [
   { path: '/', name: 'home', component: () => import('../views/HomeView.vue') },
@@ -15,7 +16,15 @@ const routes = [
   { path: '/settings', name: 'settings', component: () => import('../views/SettingsView.vue') },
 ]
 
+function createAppHistory() {
+  // 桌面壳 loadFile 时为 file://，HTML5 history 无法解析为 /
+  if (typeof window !== 'undefined' && window.location.protocol === 'file:') {
+    return createWebHashHistory()
+  }
+  return createWebHistory(import.meta.env.BASE_URL)
+}
+
 export default createRouter({
-  history: createWebHistory(import.meta.env.BASE_URL),
+  history: createAppHistory(),
   routes,
 })

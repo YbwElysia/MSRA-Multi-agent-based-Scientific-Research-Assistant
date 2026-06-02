@@ -1,13 +1,7 @@
 """
-对话管理 API — MainAgent 多轮对话入口
-ybw [2026-05-23]: 新建此文件。
-
-端点：
-  POST   /api/conversations              创建新对话
-  GET    /api/conversations              列出所有对话（摘要）
-  GET    /api/conversations/{id}         获取对话详情（含消息列表）
-  DELETE /api/conversations/{id}         删除对话
-  POST   /api/conversations/{id}/chat    发送消息并触发 MainAgent
+对话管理 API — Orchestrator + Handoff 多轮对话入口
+ybw [2026-05-23]: 新建。
+ybw [2026-05-27]: MainAgent 显式交接并真调各专家（orchestrator + specialist_dispatch）。
 """
 
 from datetime import datetime
@@ -18,14 +12,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.agents import main_agent
+from app.agents.orchestrator import handle_conversation_turn
 from app.core.database import get_db
-from app.models.entities import Conversation, ConversationMessage
+from app.models.entities import Conversation, ConversationMessage, Paper
 
 router = APIRouter()
 
-
-# ── Pydantic 模型 ─────────────────────────────────────────────
 
 class ConversationCreate(BaseModel):
     title: str = "新对话"
@@ -44,11 +36,11 @@ class MessageOut(BaseModel):
         from_attributes = True
 
 
-# ybw [2026-05-23]: 列表接口用轻量摘要模型，不含 messages，避免触发懒加载
 class ConversationSummary(BaseModel):
     id: int
     title: str
     paper_id: int | None
+    active_agent: str | None = "MainAgent"
     created_at: datetime
     updated_at: datetime
 
@@ -56,11 +48,11 @@ class ConversationSummary(BaseModel):
         from_attributes = True
 
 
-# 详情接口用完整模型（含 messages，需配合 selectinload）
 class ConversationOut(BaseModel):
     id: int
     title: str
     paper_id: int | None
+    active_agent: str | None = "MainAgent"
     created_at: datetime
     updated_at: datetime
     messages: list[MessageOut] = []
@@ -80,34 +72,43 @@ class ChatResponse(BaseModel):
     agent_name: str
     conversation_id: int
     message_id: int
+    meta: dict | None = None
+    handoff_notice: str | None = None
+    handoff_notice_id: int | None = None
+    active_agent: str | None = None
 
 
-# ── 端点实现 ─────────────────────────────────────────────────
+async def _paper_context(
+    db: AsyncSession,
+    conv: Conversation,
+    body: ChatRequest,
+) -> tuple[str | None, str | None]:
+    """优先请求体，其次会话绑定的 paper_id。"""
+    if body.paper_text and body.paper_text.strip():
+        return body.paper_text.strip(), body.paper_title
+    if not conv.paper_id:
+        return None, body.paper_title
+    paper = await db.get(Paper, conv.paper_id)
+    if not paper:
+        return None, body.paper_title
+    text = (paper.parsed_markdown or paper.abstract or "").strip()
+    return (text or None), (body.paper_title or paper.title)
+
 
 @router.post("", response_model=ConversationSummary, status_code=201)
 async def create_conversation(
     body: ConversationCreate,
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    ybw [2026-05-23]: 创建新对话会话。
-    返回 ConversationSummary（不含 messages），避免 SQLAlchemy 异步懒加载崩溃。
-    """
-    conv = Conversation(title=body.title, paper_id=body.paper_id)
+    conv = Conversation(title=body.title, paper_id=body.paper_id, active_agent="MainAgent")
     db.add(conv)
     await db.commit()
-    # ybw [2026-05-23]: 用 ConversationSummary 返回，不涉及 messages 关系，
-    # 因此不需要 selectinload，也不会触发懒加载。
     await db.refresh(conv)
     return conv
 
 
 @router.get("", response_model=list[ConversationSummary])
 async def list_conversations(db: AsyncSession = Depends(get_db)):
-    """
-    ybw [2026-05-23]: 列出所有对话摘要（不含消息体）。
-    使用 ConversationSummary 避免 N+1 查询和懒加载崩溃。
-    """
     result = await db.execute(
         select(Conversation).order_by(Conversation.updated_at.desc())
     )
@@ -116,7 +117,6 @@ async def list_conversations(db: AsyncSession = Depends(get_db)):
 
 @router.get("/{conv_id}", response_model=ConversationOut)
 async def get_conversation(conv_id: int, db: AsyncSession = Depends(get_db)):
-    """ybw [2026-05-23]: 获取对话详情，含完整消息列表。"""
     result = await db.execute(
         select(Conversation)
         .options(selectinload(Conversation.messages))
@@ -130,10 +130,7 @@ async def get_conversation(conv_id: int, db: AsyncSession = Depends(get_db)):
 
 @router.delete("/{conv_id}", status_code=204)
 async def delete_conversation(conv_id: int, db: AsyncSession = Depends(get_db)):
-    """ybw [2026-05-23]: 删除对话及其所有消息。"""
-    result = await db.execute(
-        select(Conversation).where(Conversation.id == conv_id)
-    )
+    result = await db.execute(select(Conversation).where(Conversation.id == conv_id))
     conv = result.scalar_one_or_none()
     if not conv:
         raise HTTPException(404, "对话不存在")
@@ -147,17 +144,6 @@ async def send_message(
     body: ChatRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    ybw [2026-05-23]: 发送消息并触发 MainAgent 回复。
-    流程：
-      1. 加载历史消息
-      2. 保存用户消息
-      3. 调用 MainAgent.chat_sync()
-      4. 检测意图，若需要专家则标注 agent_name
-      5. 保存 Assistant 消息
-      6. 返回回复
-    """
-    # 加载对话及历史消息
     result = await db.execute(
         select(Conversation)
         .options(selectinload(Conversation.messages))
@@ -167,13 +153,9 @@ async def send_message(
     if not conv:
         raise HTTPException(404, "对话不存在")
 
-    # 构建历史列表
-    history = [
-        {"role": msg.role, "content": msg.content}
-        for msg in conv.messages
-    ]
+    history = [{"role": msg.role, "content": msg.content} for msg in conv.messages]
+    paper_text, paper_title = await _paper_context(db, conv, body)
 
-    # 保存用户消息
     user_msg = ConversationMessage(
         conversation_id=conv_id,
         role="user",
@@ -182,41 +164,40 @@ async def send_message(
     db.add(user_msg)
     await db.flush()
 
-    # 检测意图（决定 agent_name 标注）
-    intent = main_agent.detect_intent(body.message)
-    agent_name = "MainAgent"
-    if intent:
-        agent_map = {
-            ("reader", "understand"): "ReaderAgent",
-            ("reader", "extract"): "ReaderAgent",
-            ("builder", "code"): "BuilderAgent",
-            ("builder", "slides"): "BuilderAgent",
-            ("librarian", "download"): "LibrarianAgent",
-        }
-        agent_name = agent_map.get(intent, "MainAgent")
+    turn = await handle_conversation_turn(
+        db,
+        conv,
+        body.message,
+        history,
+        paper_text=paper_text,
+        paper_title=paper_title,
+    )
 
-    # 调用 MainAgent（同步版本）
-    try:
-        reply = await main_agent.chat_sync(
-            user_message=body.message,
-            history=history,
-            paper_text=body.paper_text,
-            paper_title=body.paper_title,
+    handoff_notice_id: int | None = None
+    if turn.handoff_notice:
+        handoff_msg = ConversationMessage(
+            conversation_id=conv_id,
+            role="assistant",
+            content=turn.handoff_notice,
+            agent_name=turn.handoff_notice_agent,
+            meta={"type": "handoff"},
         )
-    except Exception as e:
-        reply = f"⚠️ 服务暂时不可用：{e}\n\n请检查大模型 API 配置（设置页面）。"
-        agent_name = "MainAgent"
+        db.add(handoff_msg)
+        await db.flush()
+        handoff_notice_id = handoff_msg.id
 
-    # 保存 Assistant 消息
     assistant_msg = ConversationMessage(
         conversation_id=conv_id,
         role="assistant",
-        content=reply,
-        agent_name=agent_name,
+        content=turn.reply,
+        agent_name=turn.reply_agent,
+        meta=turn.meta,
     )
     db.add(assistant_msg)
 
-    # ybw [2026-05-23]: 用 history 的长度判断是否是第一条消息（避免 commit 后访问 conv.messages）
+    conv.active_agent = turn.active_agent
+    conv.handoff_meta = turn.handoff_meta
+
     if len(history) == 0:
         conv.title = body.message[:40] + ("…" if len(body.message) > 40 else "")
 
@@ -224,8 +205,12 @@ async def send_message(
     await db.refresh(assistant_msg)
 
     return ChatResponse(
-        reply=reply,
-        agent_name=agent_name,
+        reply=turn.reply,
+        agent_name=turn.reply_agent,
         conversation_id=conv_id,
         message_id=assistant_msg.id,
+        meta=turn.meta,
+        handoff_notice=turn.handoff_notice,
+        handoff_notice_id=handoff_notice_id,
+        active_agent=turn.active_agent,
     )

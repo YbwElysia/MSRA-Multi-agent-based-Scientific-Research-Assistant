@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -149,6 +149,8 @@ class DigestOut(BaseModel):
     content_markdown: str
     meta: dict | None = None
     subscription_id: int | None = None
+    run_date: date | None = None
+    period_key: str | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}

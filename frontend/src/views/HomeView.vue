@@ -33,7 +33,7 @@
           :initial="{ opacity: 0, y: 10 }"
           :animate="{ opacity: 1, y: 0 }"
           :transition="{ delay: 0.1, duration: 0.35 }"
-          @click="$router.push('/papers')"
+          @click="startConversationShortcut"
         >
           <span class="placeholder-text">请输入任务，交给我来帮你完成…</span>
           <el-upload
@@ -56,7 +56,7 @@
             class="send-btn"
             :whileHover="{ scale: 1.05 }"
             :whileTap="{ scale: 0.96 }"
-            @click.stop="$router.push('/papers')"
+            @click.stop="startConversationShortcut"
           >
             <el-icon color="#fff" :size="16"><ArrowRight /></el-icon>
           </motion.button>
@@ -272,6 +272,15 @@ async function uploadPdf({ file }) {
     }
   } catch (e) {
     ElMessage.error(e.response?.data?.detail || '上传失败')
+  }
+}
+
+async function startConversationShortcut() {
+  try {
+    const res = await api.post('/conversations', { title: '新对话' })
+    router.push(`/conversations/${res.data.id}`)
+  } catch {
+    router.push('/conversations')
   }
 }
 

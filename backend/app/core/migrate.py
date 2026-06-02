@@ -58,6 +58,9 @@ def run_sqlite_migrations(conn: Connection) -> None:
     _add_column_if_missing(conn, "papers", "user_notes", "user_notes TEXT")
     # ybw [2026-05-23]: 新增对话表字段（conversations / conversation_messages 由 create_all 创建）
     _add_column_if_missing(conn, "conversations", "paper_id", "paper_id INTEGER")
+    # ybw [2026-05-27]: Handoff 会话状态
+    _add_column_if_missing(conn, "conversations", "active_agent", "active_agent VARCHAR(64) DEFAULT 'MainAgent'")
+    _add_column_if_missing(conn, "conversations", "handoff_meta", "handoff_meta JSON")
 
 
 def migrate_schema(connection: Connection) -> None:

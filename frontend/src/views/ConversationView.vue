@@ -73,8 +73,17 @@
               </div>
               <div class="msg-content-wrap">
                 <div class="msg-agent-badge" v-if="msg.agent_name">{{ agentLabel(msg.agent_name) }}</div>
-                <!-- ybw [2026-05-23]: 使用 marked 渲染 Markdown -->
-                <div class="msg-bubble assistant-bubble" v-html="renderMd(msg.content)" />
+                <!-- ybw [2026-05-27]: Handoff 交接语单独样式 -->
+                <div
+                  class="msg-bubble assistant-bubble"
+                  :class="{ 'handoff-bubble': msg.meta?.type === 'handoff' }"
+                  v-html="renderMd(msg.content)"
+                />
+                <div v-if="msg.meta?.download_url || msg.meta?.pptx_path" class="msg-actions">
+                  <button class="open-file-btn" @click="openGeneratedPpt(msg)">
+                    打开 PPTX
+                  </button>
+                </div>
                 <span class="msg-time">{{ formatTime(msg.created_at) }}</span>
               </div>
             </template>
@@ -108,24 +117,31 @@
       <!-- 输入栏 -->
       <div class="input-bar">
         <div class="input-wrap">
-          <!-- ybw [2026-05-23]: 取消禁用限制；@focus 时若无对话自动创建，实现零摩擦进入聊天 -->
           <textarea
             ref="inputEl"
             v-model="inputText"
             class="input-area"
-            placeholder="输入消息，Enter 发送，Shift+Enter 换行…"
-            :disabled="loading"
+            :placeholder="currentId ? '输入消息，Enter 发送，Shift+Enter 换行…' : '请先点击左侧 + 新建对话'"
+            :disabled="loading || !currentId"
             rows="1"
-            @focus="ensureConversation"
             @keydown.enter.exact.prevent="sendMessage"
             @input="autoResize"
           />
-          <button class="send-btn" :disabled="!inputText.trim() || loading" @click="sendMessage">
+          <button class="send-btn" :disabled="!currentId || !inputText.trim() || loading" @click="sendMessage">
             <el-icon :size="16" color="#fff"><Promotion /></el-icon>
           </button>
         </div>
         <!-- ybw [2026-05-23]: 底部提示文案，引导用户感知无需手动新建对话 -->
-        <p class="input-hint">直接输入即可开始 · MainAgent 支持论文理解、代码生成、文献分析</p>
+        <p class="input-hint">
+          <template v-if="currentId">
+            <span v-if="activeAgent && activeAgent !== 'MainAgent'" class="active-agent-tag">
+              当前：{{ agentLabel(activeAgent) }}
+            </span>
+            <span v-else>MainAgent 协调各专家</span>
+            · 说「返回主助手」可交回 Main
+          </template>
+          <template v-else>点击左侧 + 或侧栏「新建对话」开始</template>
+        </p>
       </div>
     </div>
   </div>
@@ -136,6 +152,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ChatDotRound, Close, Cpu, Plus, Promotion, User } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import { marked } from 'marked'
 import { motion } from 'motion-v'
 import api from '../api/client'
@@ -148,20 +165,23 @@ const currentId = ref(null)
 const currentMessages = ref([])
 const inputText = ref('')
 const loading = ref(false)
+const creating = ref(false)
+const activeAgent = ref('MainAgent')
 const messagesWrap = ref(null)
 const inputEl = ref(null)
 
 // ybw [2026-05-23]: 快捷提示，引导用户快速上手
 const quickPrompts = [
+  '生成今日大模型前沿日报',
   '帮我分析一篇论文',
   '如何下载 arXiv 论文？',
   '生成论文代码框架',
-  '什么是 Transformer？',
 ]
 
 function agentLabel(name) {
   const map = {
     MainAgent: '🤖 MainAgent',
+    TrackerAgent: '📡 TrackerAgent',
     ReaderAgent: '📖 ReaderAgent',
     BuilderAgent: '🔨 BuilderAgent',
     LibrarianAgent: '📚 LibrarianAgent',
@@ -191,12 +211,6 @@ function autoResize() {
   inputEl.value.style.height = Math.min(inputEl.value.scrollHeight, 160) + 'px'
 }
 
-// ybw [2026-05-23]: 点击输入框时自动创建对话（零摩擦 UX，不再需要手动点 + 按钮）
-async function ensureConversation() {
-  if (currentId.value) return
-  await newConversation()
-}
-
 async function loadConversations() {
   try {
     const res = await api.get('/conversations')
@@ -210,19 +224,27 @@ async function loadMessages(id) {
   try {
     const res = await api.get(`/conversations/${id}`)
     currentMessages.value = res.data.messages || []
+    activeAgent.value = res.data.active_agent || 'MainAgent'
     scrollToBottom()
   } catch {
     currentMessages.value = []
+    activeAgent.value = 'MainAgent'
   }
 }
 
+// ybw [2026-05-27]: 仅用户点击「+」/侧栏「新建对话」/空态快捷问题 chip 时创建
 async function newConversation() {
+  if (creating.value) return
+  creating.value = true
   try {
     const res = await api.post('/conversations', { title: '新对话' })
     conversations.value.unshift(res.data)
     await openConversation(res.data.id)
   } catch (e) {
     console.error('创建对话失败', e)
+    ElMessage.error('创建对话失败')
+  } finally {
+    creating.value = false
   }
 }
 
@@ -239,6 +261,7 @@ async function deleteConversation(id) {
     if (currentId.value === id) {
       currentId.value = null
       currentMessages.value = []
+      activeAgent.value = 'MainAgent'
       router.replace('/conversations')
     }
   } catch (e) {
@@ -255,10 +278,9 @@ async function startWithPrompt(prompt) {
 async function sendMessage() {
   const text = inputText.value.trim()
   if (!text || loading.value) return
-  // ybw [2026-05-23]: 若还没有对话（未点 + 但直接发消息），自动创建
   if (!currentId.value) {
-    await newConversation()
-    if (!currentId.value) return // 创建失败则退出
+    ElMessage.info('请先点击左侧 + 或侧栏「新建对话」')
+    return
   }
 
   inputText.value = ''
@@ -280,16 +302,31 @@ async function sendMessage() {
     })
     const reply = res.data
 
-    // 追加助手消息
+    // ybw [2026-05-27]: Handoff 时先展示 MainAgent 交接语，再展示专家回复
+    if (reply.handoff_notice) {
+      currentMessages.value.push({
+        id: reply.handoff_notice_id || Date.now() + 0.5,
+        role: 'assistant',
+        content: reply.handoff_notice,
+        agent_name: 'MainAgent',
+        meta: { type: 'handoff' },
+        created_at: new Date().toISOString(),
+      })
+    }
+
     currentMessages.value.push({
       id: reply.message_id,
       role: 'assistant',
       content: reply.reply,
       agent_name: reply.agent_name,
+      meta: reply.meta,
       created_at: new Date().toISOString(),
     })
 
-    // 更新对话列表中的标题（可能已自动更新）
+    if (reply.active_agent) {
+      activeAgent.value = reply.active_agent
+    }
+
     await loadConversations()
   } catch (e) {
     currentMessages.value.push({
@@ -313,11 +350,30 @@ function scrollToBottom() {
   })
 }
 
+async function openGeneratedPpt(msg) {
+  const meta = msg?.meta || {}
+  if (meta.pptx_path && window.dianzianli?.openLocalFile) {
+    const res = await window.dianzianli.openLocalFile(meta.pptx_path)
+    if (res?.ok) return
+  }
+  if (meta.download_url) {
+    const host = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8765'
+    const url = `${host}${meta.download_url}`
+    window.open(url, '_blank')
+    return
+  }
+  ElMessage.warning('未找到可打开的 PPT 文件')
+}
+
 // 路由参数变化时加载对应对话
 watch(() => route.params.id, async (id) => {
   if (id) {
-    currentId.value = parseInt(id)
+    currentId.value = parseInt(id, 10)
     await loadMessages(currentId.value)
+  } else {
+    currentId.value = null
+    currentMessages.value = []
+    activeAgent.value = 'MainAgent'
   }
 }, { immediate: true })
 
@@ -551,6 +607,12 @@ onMounted(async () => {
   border: 1px solid var(--border);
   border-top-left-radius: 4px;
 }
+/* ybw [2026-05-27]: Orchestrator 交接语气泡 */
+.handoff-bubble {
+  background: linear-gradient(135deg, #f0f4ff 0%, #f8f9fc 100%);
+  border-color: #c7d2fe;
+  font-size: 13.5px;
+}
 .user-bubble {
   background: #1a1a1a;
   color: #fff;
@@ -619,6 +681,21 @@ onMounted(async () => {
   color: var(--muted);
   padding: 0 2px;
 }
+.msg-actions {
+  margin: 8px 2px 4px;
+}
+.open-file-btn {
+  border: 1px solid #c7d2fe;
+  background: #eef2ff;
+  color: #3730a3;
+  border-radius: 10px;
+  font-size: 12px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.open-file-btn:hover {
+  background: #e0e7ff;
+}
 
 /* ── 底部输入栏 ── */
 .input-bar {
@@ -681,5 +758,9 @@ onMounted(async () => {
   font-size: 11px;
   color: var(--muted);
   text-align: center;
+}
+.active-agent-tag {
+  color: #4f46e5;
+  font-weight: 600;
 }
 </style>

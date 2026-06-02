@@ -8,4 +8,5 @@ contextBridge.exposeInMainWorld('dianzianli', {
   winMaximize: () => ipcRenderer.send('win-maximize'),
   winClose: () => ipcRenderer.send('win-close'),
   winIsMaximized: () => ipcRenderer.invoke('win-is-maximized'),
+  openLocalFile: (filePath) => ipcRenderer.invoke('open-local-file', filePath),
 })

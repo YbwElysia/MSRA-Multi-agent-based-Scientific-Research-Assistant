@@ -3,7 +3,7 @@
 //   2. 注册 IPC 处理程序：win-minimize / win-maximize / win-close
 //   3. 保持原有后端启动、端口检测、环境变量逻辑不变
 
-const { app, BrowserWindow, dialog, ipcMain } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron')
 const path = require('path')
 const { spawn } = require('child_process')
 const fs = require('fs')
@@ -133,6 +133,17 @@ function registerWindowIpc() {
   // 前端可通过此 IPC 查询当前是否最大化状态
   ipcMain.handle('win-is-maximized', () => {
     return mainWindow ? mainWindow.isMaximized() : false
+  })
+  // 打开本地文件（用于一键打开导出的 PPTX）
+  ipcMain.handle('open-local-file', async (_, filePath) => {
+    if (!filePath || typeof filePath !== 'string') return { ok: false, error: 'invalid_path' }
+    try {
+      const err = await shell.openPath(filePath)
+      if (err) return { ok: false, error: err }
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: e?.message || 'open_failed' }
+    }
   })
 }
 

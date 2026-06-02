@@ -33,8 +33,17 @@
           <span class="brand-name">科研文献智能</span>
         </div>
 
-        <!-- ── 新建对话（MainAgent 入口，最顶部）── -->
-        <!-- ybw [2026-05-23]: 点击跳转到对话页，页面会自动创建新对话 -->
+        <!-- ybw [2026-05-27]: 明确「首页」入口，避免启动后不知回到主界面 -->
+        <a
+          class="nav-home"
+          :class="{ active: isActive('/') }"
+          @click="$router.push('/')"
+        >
+          <el-icon :size="14"><House /></el-icon>
+          <span>首页</span>
+        </a>
+
+        <!-- ── 新建对话（MainAgent 入口）── -->
         <button class="new-chat-btn" @click="startNewChat">
           <el-icon :size="14"><EditPen /></el-icon>
           <span>新建对话</span>
@@ -209,7 +218,7 @@
 // ybw [2026-05-23]: 重构导入，新增树形导航相关逻辑
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowRight, Cpu, EditPen, Plus } from '@element-plus/icons-vue'
+import { ArrowRight, Cpu, EditPen, House, Plus } from '@element-plus/icons-vue'
 import { motion } from 'motion-v'
 import api from './api/client'
 
@@ -295,9 +304,22 @@ function winMinimize() { window.dianzianli?.winMinimize?.() }
 function winMaximize() { window.dianzianli?.winMaximize?.() }
 function winClose()    { window.dianzianli?.winClose?.()    }
 
-onMounted(() => {
+onMounted(async () => {
   loadHealth()
   loadRecentPapers()
+  await router.isReady()
+  // ybw [2026-05-27]: 无法识别的路径（常见于 Electron file:// + history）回到首页
+  const p = route.path
+  const known =
+    p === '/' ||
+    p.startsWith('/conversations') ||
+    p.startsWith('/papers') ||
+    p.startsWith('/tracker') ||
+    p.startsWith('/builder') ||
+    p.startsWith('/settings')
+  if (!known) {
+    router.replace('/')
+  }
 })
 
 watch(() => route.path, (p) => {
@@ -405,6 +427,30 @@ defineExpose({ refreshHealth: loadHealth })
 }
 .brand-name {
   font-size: 13px; font-weight: 700; color: #0f0f0f; letter-spacing: -0.02em;
+}
+
+/* ybw [2026-05-27]: 侧栏首页入口 */
+.nav-home {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  margin-bottom: 4px;
+  border-radius: var(--radius);
+  font-size: 13px;
+  font-weight: 600;
+  color: #2a2a2a;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background 0.12s;
+  flex-shrink: 0;
+}
+.nav-home:hover { background: rgba(0,0,0,0.05); }
+.nav-home.active {
+  background: var(--surface);
+  box-shadow: var(--shadow-nav);
+  color: #0f0f0f;
 }
 
 /* 新建对话按钮 */

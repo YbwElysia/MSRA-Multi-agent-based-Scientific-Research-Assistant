@@ -4,19 +4,12 @@ ybw [2026-05-23]: 新建此文件。
 职责：
   1. 理解用户自然语言意图
   2. 维护多轮对话历史
-  3. 决策是否需要路由到专家 Agent（Reader/Builder/Librarian）
-  4. 汇总专家结果并以自然语言返回给用户
+  3. 与 Orchestrator 配合：对话 API 根据意图真调 Tracker/Reader/Builder/Librarian
+  4. 一般概念问答由 MainAgent 直接 LLM 回答
 
-路由规则（关键词意图识别，无需 tool-calling 支持）：
-  - "分析/理解/解读/介绍 + 论文"   → ReaderAgent.understand()
-  - "提取/复现/实现"                → ReaderAgent.extract_impl()
-  - "生成代码/代码框架"             → BuilderAgent.generate_code()
-  - "PPT/幻灯片/汇报"              → BuilderAgent.generate_slides()
-  - "下载/获取 + arXiv"             → LibrarianAgent.download()
-  - 其余问题                         → MainAgent 自行回答（通用 RAG 或 LLM）
+关键词回退路由（见 detect_intent）覆盖 Tracker / Reader / Builder / Librarian 各能力。
 """
 
-import json
 import re
 from typing import AsyncGenerator
 
@@ -28,25 +21,30 @@ from app.core.llm import get_chat_llm
 MAIN_SYSTEM_PROMPT = """你是「科研文献智能」系统的核心对话助手（MainAgent）。
 你擅长科研文献领域，能够回答用户关于论文、研究方法、技术细节的各类问题。
 
-你可以调用以下专家能力（在回答前先判断是否需要）：
-- [reader:understand]  深度理解一篇论文（需要提供论文内容）
-- [reader:extract]     提取论文实现要点（需要提供论文内容）
-- [builder:code]       根据实现要点生成代码框架
-- [builder:slides]     生成 PPT / 汇报材料
-- [librarian:download] 下载 arXiv 论文（需要 arXiv ID）
-
-当用户请求涉及以上专业能力时，在回复中以 JSON 格式声明调用意图：
-<agent_call>{"agent": "reader", "action": "understand", "reason": "用户要求分析论文"}</agent_call>
+系统会通过 Orchestrator 将任务交给以下专家（对话 API 会自动执行，你只需在一般问答时直接回答）：
+- TrackerAgent：前沿日报、周报、热点、论文列表、arXiv 采集
+- ReaderAgent：论文理解、实现提取、RAG 问答（需绑定论文）
+- BuilderAgent：代码骨架、汇报材料
+- LibrarianAgent：下载 arXiv PDF
 
 若不需要专家，直接用中文回答即可，保持专业、简洁、有洞察力的风格。"""
 
 
 # ybw [2026-05-23]: 意图路由正则表达式，避免依赖 tool-calling API
+# ybw [2026-05-27]: 补充 TrackerAgent 关键词（Orchestrator LLM 失败时的回退）
 _INTENT_PATTERNS = [
+    (re.compile(r"(周报)"), "tracker", "weekly"),
+    (re.compile(r"(热点|趋势分析|研究趋势)"), "tracker", "trends"),
+    (re.compile(r"(跟踪列表|已跟踪|前沿列表|列出.{0,8}跟踪)"), "tracker", "feed"),
+    (re.compile(r"(仅采集|只采集|只拉取|只抓)"), "tracker", "fetch_only"),
+    (re.compile(r"(前沿日报|大模型.{0,8}(日报|动态)|今日.{0,6}(简报|摘要|前沿)|生成.{0,4}日报)"), "tracker", "daily"),
     (re.compile(r"(分析|理解|解读|总结|介绍).{0,10}(论文|这篇|该论文)"), "reader", "understand"),
     (re.compile(r"(提取|复现|实现|代码要点|关键步骤)"), "reader", "extract"),
+    (re.compile(r"(RAG|检索问答|基于论文).{0,10}(问|答|查询)"), "reader", "rag"),
     (re.compile(r"(生成代码|代码框架|代码骨架|写代码|实现代码)"), "builder", "code"),
-    (re.compile(r"(PPT|幻灯片|汇报材料|演讲稿|讲解视频)"), "builder", "slides"),
+    (re.compile(r"(PPT|幻灯片|汇报材料|演讲稿|讲解视频|pptx?)", re.IGNORECASE), "builder", "slides"),
+    (re.compile(r"(生成|做|写|制作).{0,12}(PPT|幻灯片|汇报)", re.IGNORECASE), "builder", "slides"),
+    (re.compile(r"为([A-Za-z][A-Za-z0-9_-]{2,30})(?:生成|制作|做|写).{0,6}(?:PPT|幻灯片|汇报)?", re.I), "builder", "slides"),
     (re.compile(r"(下载|获取).{0,10}(论文|arxiv|arXiv|pdf)", re.IGNORECASE), "librarian", "download"),
 ]
 
@@ -139,16 +137,3 @@ async def chat_sync(
     resp = await llm.ainvoke(messages)
     return resp.content or ""
 
-
-def extract_agent_call(response_text: str) -> dict | None:
-    """
-    ybw [2026-05-23]: 从 LLM 回复中解析 <agent_call>{...}</agent_call> 声明。
-    返回 {"agent": ..., "action": ..., "reason": ...} 或 None。
-    """
-    match = re.search(r"<agent_call>(.*?)</agent_call>", response_text, re.DOTALL)
-    if not match:
-        return None
-    try:
-        return json.loads(match.group(1).strip())
-    except json.JSONDecodeError:
-        return None
