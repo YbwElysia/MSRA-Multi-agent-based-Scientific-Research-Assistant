@@ -271,29 +271,51 @@ async def tool_digest_compose(
     )
     type_hint = {
         "daily": (
-            "今日前沿日报，目标 1200-1800 字。不要压缩原有概览、分主题要点和论文速览；"
-            "智能体栏目是追加内容。固定结构：# 今日前沿日报；## 今日概览（300-500 字）；"
-            "## 分主题要点（2-4 个主题，每个 180-300 字）；## 重点论文速览（3-5 篇，"
-            "每篇 100-160 字）；## 今日重点推荐（1 篇，说明为什么值得读、适合谁读）；"
-            "## 论文分工建议（先读/略读/适合复现/适合综述引用）；## 订阅目标偏差提醒"
-            "（高/中/低匹配度和依据）；## 可以继续追问的研究问题（3 个）。"
-        ),
-        "weekly": (
-            "本周前沿周报，目标 1800-2500 字。不要压缩原有周概览、主题演化和重点论文清单；"
-            "智能体栏目是追加内容。固定结构：# 本周前沿周报；## 本周概览（400-600 字）；"
-            "## 主题演化（3 个主题，每个 250-350 字）；## 重点论文清单（5-8 篇，"
-            "每篇 100-150 字）；## 本周必读 3 篇（每篇给理由）；## 论文分工建议；"
-            "## 订阅目标偏差提醒；## 下周值得继续关注的研究问题（3 个，每个 80-120 字）。"
-        ),
-        "trends": (
-            "热点趋势分析，目标 1500-2200 字。不要压缩原有趋势概览和趋势解释；"
-            "智能体栏目是追加内容。固定结构：# 趋势分析；## 趋势概览（300-500 字）；"
-            "## 趋势雷达（3 个方向，每个包含热度、相关论文、判断依据）；"
-            "## 机会 / 风险 / 观察指标（每个趋势都写）；## 证据强弱判断"
-            "（哪些结论有论文支持，哪些仍然证据不足）；## 论文分工建议；"
+            "今日前沿日报，目标 1200-1800 字。固定结构：# 今日前沿日报；"
+            "## 今日概览（300-500 字）；## 分主题要点（2-4 个主题，每个 180-300 字）；"
+            "## 重点论文速览（3-5 篇，每篇 100-160 字）；## 今日重点推荐（1 篇，说明为什么值得读、适合谁读）；"
+            "## 论文分工建议（精读/略读/适合复现/适合综述引用）；## 订阅目标偏差提醒（高/中/低匹配度和依据）；"
             "## 可以继续追问的研究问题（3 个）。"
         ),
+        "weekly": (
+            "本周前沿周报，目标 1800-2500 字。固定结构：# 本周前沿周报；"
+            "## 本周概览（400-600 字）；## 主题演化（3 个主题，每个 250-350 字）；"
+            "## 重点论文清单（5-8 篇，每篇 100-150 字）；## 本周必读 3 篇（每篇给理由）；"
+            "## 论文分工建议；## 订阅目标偏差提醒；## 下周值得继续关注的研究问题（3 个，每个 80-120 字）。"
+        ),
+        "trends": (
+            "热点趋势分析，目标 1500-2200 字。固定结构：# 趋势分析；"
+            "## 趋势概览（300-500 字）；## 趋势雷达（3 个方向，每个包含热度、相关论文、判断依据）；"
+            "## 机会 / 风险 / 观察指标（每个趋势都写）；## 证据强弱判断；"
+            "## 论文分工建议；## 可以继续追问的研究问题（3 个）。"
+        ),
     }.get(digest_type, "科研前沿摘要，目标 1200 字以上。")
+
+    history_section_hint = {
+        "daily": (
+            "必须固定包含二级标题 `## 近期延续与变化`。"
+            "该栏目基于 report_history.daily_reports 分析过去三次日报与本次论文之间的延续、变化、增强和减弱。"
+            "如果 daily_reports 为“无”，该栏目写：暂无历史报告可对比，本次仅基于当前采集论文判断。"
+        ),
+        "weekly": (
+            "必须固定包含二级标题 `## 与上周相比`。"
+            "该栏目基于 report_history.daily_reports 和 report_history.weekly_reports 分析上周日报、上周周报与本周论文之间的延续、变化、增强和减弱。"
+            "如果 daily_reports 和 weekly_reports 都为“无”，该栏目写：暂无上周日报或周报可对比，本次仅基于当前采集论文判断。"
+        ),
+    }.get(digest_type, "")
+    if history_section_hint:
+        type_hint = f"{type_hint}{history_section_hint}"
+
+    history_context = {
+        **(history_context or {}),
+        "report_history_instructions": {
+            "source": "Only use report_history provided by the system.",
+            "empty_rule": "If daily_reports or weekly_reports is empty or marked as no history, do not invent past reports or trends.",
+            "daily_rule": "For daily digests, use the previous three daily digests to analyze continuity and change.",
+            "weekly_rule": "For weekly digests, use last week's daily digests and last week's weekly digest for comparison.",
+            "scope_rule": "Historical comparison is additive; it must not replace the main overview, topic analysis, or key-paper sections.",
+        },
+    }
 
     resp = await llm.ainvoke(
         [
@@ -304,7 +326,6 @@ async def tool_digest_compose(
                     "不要输出“好的”“以下是”“根据您提供的论文”“我为您生成了”等客套开场白。"
                     "不要解释你在做什么。"
                     "语气像研究助理，直接给判断，不要写空泛套话。"
-                    "新增智能体栏目必须作为加法追加，不能用它们替代或压缩正文分析。"
                     "若论文材料较少，也要说明证据不足，并尽量保持结构完整。"
                     "如果论文数量不足，也要基于已有论文给出保守结论。"
                     "不要自行生成、编造或展示生成时间、当前日期、当前时刻；"

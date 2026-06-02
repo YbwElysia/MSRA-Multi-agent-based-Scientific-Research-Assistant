@@ -340,6 +340,91 @@ async def _history_context(
     }
 
 
+def _digest_history_item(digest: Digest, *, content_limit: int = 2800) -> dict:
+    content = digest.content_markdown or ""
+    if len(content) > content_limit:
+        content = content[:content_limit].rstrip() + "\n\n[内容已截断]"
+    return {
+        "period_key": digest.period_key or (digest.run_date.isoformat() if digest.run_date else None),
+        "title": digest.title,
+        "created_at": digest.created_at.isoformat() if digest.created_at else None,
+        "content_markdown": content,
+    }
+
+
+async def _digest_report_history_context(
+    db: AsyncSession,
+    subscription_id: int | None,
+    mode: str,
+    run_date: str | date | None,
+) -> dict:
+    if not subscription_id or mode not in ("daily", "weekly"):
+        return {}
+
+    if isinstance(run_date, str):
+        current_run_date = date.fromisoformat(run_date)
+    elif isinstance(run_date, date):
+        current_run_date = run_date
+    else:
+        current_run_date, _ = current_tracker_period(mode)
+
+    if mode == "daily":
+        result = await db.execute(
+            select(Digest)
+            .where(
+                Digest.subscription_id == subscription_id,
+                Digest.digest_type == "daily",
+                Digest.run_date.is_not(None),
+                Digest.run_date < current_run_date,
+            )
+            .order_by(Digest.run_date.desc(), Digest.created_at.desc())
+            .limit(3)
+        )
+        daily_reports = [_digest_history_item(digest) for digest in result.scalars().all()]
+        return {
+            "mode": "daily",
+            "daily_reports": daily_reports or "无",
+            "weekly_reports": "无",
+            "note": "日报生成时参考过去三次同订阅日报；没有历史报告时为“无”。",
+        }
+
+    previous_week_start = current_run_date - timedelta(days=7)
+    previous_week_end = previous_week_start + timedelta(days=6)
+    daily_result = await db.execute(
+        select(Digest)
+        .where(
+            Digest.subscription_id == subscription_id,
+            Digest.digest_type == "daily",
+            Digest.run_date.is_not(None),
+            Digest.run_date.between(previous_week_start, previous_week_end),
+        )
+        .order_by(Digest.run_date.asc(), Digest.created_at.asc())
+    )
+    weekly_result = await db.execute(
+        select(Digest)
+        .where(
+            Digest.subscription_id == subscription_id,
+            Digest.digest_type == "weekly",
+            Digest.run_date.is_not(None),
+            Digest.run_date.between(previous_week_start, previous_week_end),
+        )
+        .order_by(Digest.run_date.desc(), Digest.created_at.desc())
+        .limit(1)
+    )
+    daily_reports = [_digest_history_item(digest, content_limit=1800) for digest in daily_result.scalars().all()]
+    weekly_reports = [_digest_history_item(digest) for digest in weekly_result.scalars().all()]
+    return {
+        "mode": "weekly",
+        "previous_week": {
+            "start": previous_week_start.isoformat(),
+            "end": previous_week_end.isoformat(),
+        },
+        "daily_reports": daily_reports or "无",
+        "weekly_reports": weekly_reports or "无",
+        "note": "周报生成时参考上周日报和上周周报；没有历史报告时为“无”。",
+    }
+
+
 def _top_categories(papers: list[dict], limit: int = 5) -> list[dict]:
     counts: dict[str, int] = {}
     for paper in papers:
@@ -380,14 +465,12 @@ def _traceability_markdown(
     brief_count: int,
     tools_used: list[str],
 ) -> str:
-    tools = ", ".join(tools_used) or "无"
     return (
         "\n\n## 本报告生成依据\n"
         f"- arXiv 拉取：{fetched_count} 篇\n"
         f"- 去重后：{deduped_count} 篇\n"
         f"- 纳入报告：{report_count} 篇\n"
         f"- 生成简报：{brief_count} 篇\n"
-        f"- 使用工具：{tools}\n"
         "- 排序依据：订阅方向、文献库相关性、主题归类结果与论文摘要。"
     )
 
@@ -571,6 +654,16 @@ async def run_tracker_workflow(
                 subscription_id,
                 {p["arxiv_id"] for p in papers if p.get("arxiv_id")},
             )
+            report_history_context = await _digest_report_history_context(
+                db,
+                subscription_id,
+                mode,
+                run_date or (tracker_run.run_date if tracker_run else None),
+            )
+            history_context = {
+                **history_context,
+                "report_history": report_history_context or "无",
+            }
             digest_md, m5 = await tool_digest_compose(
                 papers,
                 digest_type,
@@ -601,6 +694,7 @@ async def run_tracker_workflow(
                 meta={
                     "topics": m4.get("topic_distribution"),
                     "tools_used": tools_used,
+                    "report_history": report_history_context or "无",
                 },
             )
             db.add(digest)
