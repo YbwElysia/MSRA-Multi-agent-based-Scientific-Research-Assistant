@@ -102,13 +102,29 @@ class LocalPaperRAG:
             {"text": chunks[i], "score": 0.0} for i in range(min(top_k, len(chunks)))
         ]
 
-    async def answer_with_rag(self, paper_id: int, question: str, paper_title: str) -> tuple[str, list[dict]]:
+    async def answer_with_rag(
+        self,
+        paper_id: int,
+        question: str,
+        paper_title: str,
+        history: list[dict[str, str]] | None = None,
+    ) -> tuple[str, list[dict]]:
         from langchain_core.messages import HumanMessage, SystemMessage
 
         from app.core.llm import get_chat_llm
 
         hits = self.search(paper_id, question)
         context = "\n\n---\n\n".join(h["text"] for h in hits if h.get("text"))
+        history_text = ""
+        if history:
+            turns = []
+            for i, item in enumerate(history, start=1):
+                q = (item.get("question") or "").strip()
+                a = (item.get("answer") or "").strip()
+                if q or a:
+                    turns.append(f"第 {i} 轮\n用户：{q}\n助手：{a[:1200]}")
+            if turns:
+                history_text = "历史问答上下文：\n" + "\n\n".join(turns) + "\n\n"
         llm = get_chat_llm()
         resp = await llm.ainvoke(
             [
@@ -119,7 +135,7 @@ class LocalPaperRAG:
                     )
                 ),
                 HumanMessage(
-                    content=f"论文: {paper_title}\n问题: {question}\n\n相关片段:\n{context}"
+                    content=f"论文: {paper_title}\n{history_text}当前问题: {question}\n\n相关片段:\n{context}"
                 ),
             ]
         )
