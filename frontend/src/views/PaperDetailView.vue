@@ -189,7 +189,7 @@
           <div class="artifact-body">
             <el-empty
               v-if="!selectedArtifact && !isSelectedProcessing"
-              :description="`点击上方「${selectedProcess.action}」开始处理`"
+              :description="emptyProcessDescription"
               :image-size="60"
             />
             <div v-else-if="isSelectedProcessing" class="running-hint">
@@ -278,6 +278,10 @@ const selectedArtifact   = computed(() => latestArtifactFor(selectedProcess.valu
 const isSelectedProcessing = computed(() => isProcessRunning(selectedProcess.value))
 const isPipelineRunning  = computed(() => Boolean(runningTask.value) || running.value)
 const renderedSelectedMarkdown = computed(() => md(withHeadingAnchors(selectedArtifact.value?.content || '')))
+const emptyProcessDescription = computed(() => {
+  if (selectedProcess.value.key === 'implement') return '点击上方「代码」或「PPT」开始处理'
+  return `点击上方「${selectedProcess.value.action}」开始处理`
+})
 const qaHistory = computed(() => artifacts.value
   .filter(a => a.artifact_type === 'qa')
   .sort((a, b) => new Date(a.created_at || 0) - new Date(b.created_at || 0)))
