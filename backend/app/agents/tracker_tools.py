@@ -33,7 +33,7 @@ POLITE_PREFIX_RE = re.compile(
 def tool_arxiv_daily_fetch(
     keywords: str,
     arxiv_category: str | None = None,
-    max_results: int = 20,
+    max_results: int = 5,
     mode: str = "daily",
 ) -> tuple[list[dict], dict]:
     """工具：arxiv_daily_fetch — 从 arXiv 获取最新论文（类似 Daily Papers 数据源）。"""
@@ -255,7 +255,7 @@ async def tool_digest_compose(
 ) -> tuple[str, dict]:
     """工具：digest_compose — 生成日报/周报/热点趋势 Markdown。"""
     llm = get_chat_llm(temperature=0.3)
-    material_limit = {"daily": 10, "weekly": 20, "trends": 20}.get(digest_type, 12)
+    material_limit = {"daily": 10, "weekly": 10, "trends": 10}.get(digest_type, 10)
     abstract_limit = 420 if digest_type == "weekly" else 500
     briefs = "\n\n---\n\n".join(
         (

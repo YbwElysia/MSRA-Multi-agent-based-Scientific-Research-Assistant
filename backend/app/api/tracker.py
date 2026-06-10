@@ -24,14 +24,15 @@ class TrackerRunRequest(BaseModel):
     subscription_id: int | None = None
     keywords: str | None = None
     arxiv_category: str | None = None
-    max_results: int = 20
-    brief_limit: int | None = None
+    max_results: int = Field(default=5, ge=5, le=10)
+    brief_limit: int | None = Field(default=None, ge=5, le=10)
     mode: str = Field(
         default="daily",
         description="daily|weekly|trends|fetch_only|recommend",
     )
     generate_briefs: bool = True
     use_library_recommend: bool = True
+    force_refresh: bool = False
 
 
 class TrackedPaperOut(BaseModel):

@@ -1,7 +1,13 @@
 """arXiv open data access for frontier paper collection."""
 
+from __future__ import annotations
+
+import os
+import re
 import time
 import xml.etree.ElementTree as ET
+from html import unescape
+from html.parser import HTMLParser
 from http.client import IncompleteRead
 from math import ceil
 from threading import Lock
@@ -15,8 +21,11 @@ TRANSIENT_RETRY_DELAY_SECONDS = 2
 ARXIV_BATCH_SIZE = 5
 ARXIV_MAX_BATCHES = 3
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
+ARXIV_RSS_URL_TEMPLATE = "https://rss.arxiv.org/rss/{archive}"
+ARXIV_SEARCH_URL = "https://arxiv.org/search/"
 ARXIV_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
+RSS_CANDIDATE_MULTIPLIER = 5
 
 _arxiv_request_lock = Lock()
 _last_arxiv_request_finished_at = 0.0
@@ -33,6 +42,19 @@ def format_arxiv_query(keywords: str) -> str:
     return " ".join(parts)
 
 
+def _proxy_env_snapshot() -> dict[str, str]:
+    keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+    return {key: os.environ.get(key, "") for key in keys if os.environ.get(key)}
+
+
+def _looks_like_proxy_refusal(exc: Exception) -> bool:
+    text = str(exc).lower()
+    if "winerror 10061" not in text and "connection refused" not in text:
+        return False
+    proxy_text = " ".join(_proxy_env_snapshot().values()).lower()
+    return bool(proxy_text) and ("127.0.0.1" in proxy_text or "localhost" in proxy_text)
+
+
 def _is_arxiv_rate_limit_error(exc: Exception) -> bool:
     text = str(exc).lower()
     return "429" in text or "too many requests" in text or "rate limit" in text
@@ -44,12 +66,14 @@ def _is_transient_arxiv_read_error(exc: Exception) -> bool:
         "incompleteread",
         "connection broken",
         "connection reset",
+        "connection refused",
         "peer closed connection",
         "complete message body",
         "remote end closed",
         "timed out",
         "timeout",
         "temporarily unavailable",
+        "winerror 10061",
     )
     return isinstance(exc, (IncompleteRead, TimeoutError, ConnectionError, URLError)) or any(
         marker in text for marker in markers
@@ -102,12 +126,138 @@ def _paper_from_atom_entry(entry: ET.Element) -> dict:
     }
 
 
+def _category_query(category: str | None) -> str:
+    normalized = (category or "").strip().lower()
+    if not normalized or normalized == "all":
+        return ""
+    if "." in normalized:
+        return f"cat:{normalized}"
+    return f"cat:{normalized}.*"
+
+
+def _build_search_query(term: str, category: str | None) -> str:
+    category_part = _category_query(category)
+    if term == "all":
+        return category_part or "all"
+    keyword_part = f"all:{term}"
+    return f"{category_part} AND {keyword_part}" if category_part else keyword_part
+
+
+def _archive_for_rss(category: str | None) -> str:
+    normalized = (category or "").strip().lower()
+    if not normalized or normalized == "all":
+        return "cs"
+    return normalized.split(".", 1)[0]
+
+
+def _term_tokens(term: str) -> list[str]:
+    if term == "all" or term.lower().startswith("id:"):
+        return []
+    return [token.lower() for token in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9.+_-]*", term) if len(token) > 1]
+
+
+def _matches_term(paper: dict, term: str) -> bool:
+    tokens = _term_tokens(term)
+    if not tokens:
+        return True
+    haystack = f"{paper.get('title', '')} {paper.get('abstract', '')} {paper.get('authors', '')}".lower()
+    return all(token in haystack for token in tokens[:8])
+
+
+def _extract_arxiv_id(text: str) -> str:
+    match = re.search(r"(\d{4}\.\d{4,5})(?:v\d+)?", text or "")
+    return match.group(1) if match else ""
+
+
+def _request_bytes(
+    url: str,
+    *,
+    params: dict | None = None,
+    trust_env: bool = True,
+) -> bytes:
+    with httpx.Client(
+        timeout=ARXIV_TIMEOUT,
+        headers={"User-Agent": "research-paper-assistant/0.1"},
+        follow_redirects=True,
+        trust_env=trust_env,
+    ) as client:
+        response = client.get(url, params=params)
+        if response.status_code == 429:
+            raise RuntimeError("HTTP 429 Too Many Requests")
+        response.raise_for_status()
+        return response.content
+
+
+class _ArxivSearchHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.papers: list[dict] = []
+        self._paper: dict | None = None
+        self._capture = ""
+        self._text: list[str] = []
+        self._abstract_prefix_pending = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = {key: value or "" for key, value in attrs}
+        classes = set(attr.get("class", "").split())
+        if tag == "li" and "arxiv-result" in classes:
+            self._paper = {"arxiv_id": "", "title": "", "authors": "", "abstract": "", "published": None}
+        if self._paper is None:
+            return
+        if tag == "a" and "/abs/" in attr.get("href", ""):
+            self._paper["arxiv_id"] = _extract_arxiv_id(attr.get("href", ""))
+        elif tag == "p" and "title" in classes:
+            self._start_capture("title")
+        elif tag == "p" and "authors" in classes:
+            self._start_capture("authors")
+        elif tag == "span" and "abstract-full" in classes:
+            self._start_capture("abstract")
+            self._abstract_prefix_pending = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._paper is None:
+            return
+        if tag == "li":
+            if self._paper.get("arxiv_id") and self._paper.get("title"):
+                arxiv_id = self._paper["arxiv_id"]
+                self._paper["pdf_url"] = f"https://arxiv.org/pdf/{arxiv_id}"
+                self._paper["categories"] = []
+                self.papers.append(self._paper)
+            self._paper = None
+            self._capture = ""
+            self._text = []
+            return
+        if self._capture and tag in {"p", "span"}:
+            text = " ".join(unescape("".join(self._text)).split())
+            if self._capture == "abstract":
+                text = re.sub(r"^Abstract:\s*", "", text, flags=re.IGNORECASE)
+            if self._capture == "authors":
+                text = re.sub(r"^Authors?:\s*", "", text, flags=re.IGNORECASE)
+            self._paper[self._capture] = text
+            self._capture = ""
+            self._text = []
+            self._abstract_prefix_pending = False
+
+    def handle_data(self, data: str) -> None:
+        if not self._capture:
+            return
+        if self._abstract_prefix_pending and data.strip().lower() == "less":
+            return
+        self._text.append(data)
+
+    def _start_capture(self, field: str) -> None:
+        self._capture = field
+        self._text = []
+
+
 def _fetch_with_httpx(
     search_query: str,
     max_results: int,
     *,
     start: int = 0,
     enforce_interval: bool = True,
+    category: str | None = None,
+    trust_env: bool = True,
 ) -> list[dict]:
     _wait_for_global_rate_limit(enforce_interval=enforce_interval)
     params = {
@@ -119,12 +269,13 @@ def _fetch_with_httpx(
     if search_query.lower().startswith("id:"):
         params["id_list"] = search_query[3:].strip()
     else:
-        params["search_query"] = "all" if search_query == "all" else f"all:{search_query}"
+        params["search_query"] = _build_search_query(search_query, category)
 
     try:
         with httpx.Client(
             timeout=ARXIV_TIMEOUT,
             headers={"User-Agent": "research-paper-assistant/0.1"},
+            trust_env=trust_env,
         ) as client:
             response = client.get(ARXIV_API_URL, params=params)
             if response.status_code == 429:
@@ -136,26 +287,98 @@ def _fetch_with_httpx(
         _mark_arxiv_request_finished()
 
 
+def _fetch_with_rss(
+    term: str,
+    max_results: int,
+    *,
+    category: str | None = None,
+    enforce_interval: bool = True,
+    trust_env: bool = True,
+) -> list[dict]:
+    if term.lower().startswith("id:"):
+        return []
+    _wait_for_global_rate_limit(enforce_interval=enforce_interval)
+    try:
+        archive = _archive_for_rss(category)
+        content = _request_bytes(ARXIV_RSS_URL_TEMPLATE.format(archive=archive), trust_env=trust_env)
+        root = ET.fromstring(content)
+        papers = []
+        for item in root.findall(".//item"):
+            link = (item.findtext("link") or "").strip()
+            arxiv_id = _extract_arxiv_id(link)
+            paper = {
+                "arxiv_id": arxiv_id,
+                "title": " ".join((item.findtext("title") or "").split()),
+                "authors": "",
+                "abstract": " ".join((item.findtext("description") or "").split()),
+                "published": item.findtext("pubDate"),
+                "pdf_url": f"https://arxiv.org/pdf/{arxiv_id}" if arxiv_id else "",
+                "categories": [archive],
+            }
+            if arxiv_id and _matches_term(paper, term):
+                papers.append(paper)
+            if len(papers) >= max_results:
+                break
+        return papers
+    finally:
+        _mark_arxiv_request_finished()
+
+
+def _fetch_with_html_search(
+    term: str,
+    max_results: int,
+    *,
+    start: int = 0,
+    category: str | None = None,
+    enforce_interval: bool = True,
+    trust_env: bool = True,
+) -> list[dict]:
+    if term.lower().startswith("id:"):
+        query = term[3:].strip()
+    elif term == "all":
+        query = _archive_for_rss(category)
+    else:
+        query = term
+
+    _wait_for_global_rate_limit(enforce_interval=enforce_interval)
+    try:
+        params = {
+            "query": query,
+            "searchtype": "all",
+            "abstracts": "show",
+            "order": "-announced_date_first",
+            "size": max(25, min(50, max_results * RSS_CANDIDATE_MULTIPLIER)),
+            "start": start,
+        }
+        content = _request_bytes(ARXIV_SEARCH_URL, params=params, trust_env=trust_env)
+        parser = _ArxivSearchHTMLParser()
+        parser.feed(content.decode("utf-8", errors="replace"))
+        papers = [paper for paper in parser.papers if _matches_term(paper, term)]
+        return papers[:max_results]
+    finally:
+        _mark_arxiv_request_finished()
+
+
 def _fetch_with_arxiv_package_legacy(search: arxiv.Search, max_results: int, enforce_interval: bool = True) -> list[dict]:
     """Legacy arxiv package implementation kept for quick rollback."""
     _wait_for_global_rate_limit(enforce_interval=enforce_interval)
     try:
         papers = []
         client = arxiv.Client(page_size=max_results, delay_seconds=3.0, num_retries=0)
-        for r in client.results(search):
-            entry_id = getattr(r, "entry_id", "") or ""
+        for result in client.results(search):
+            entry_id = getattr(result, "entry_id", "") or ""
             arxiv_id = entry_id.split("/")[-1]
             if "arxiv.org/abs/" in entry_id:
                 arxiv_id = entry_id.split("/abs/")[-1]
             papers.append(
                 {
                     "arxiv_id": arxiv_id,
-                    "title": r.title,
-                    "authors": ", ".join(a.name for a in r.authors),
-                    "abstract": r.summary,
-                    "published": r.published.isoformat() if r.published else None,
-                    "pdf_url": r.pdf_url,
-                    "categories": list(r.categories) if r.categories else [],
+                    "title": result.title,
+                    "authors": ", ".join(author.name for author in result.authors),
+                    "abstract": result.summary,
+                    "published": result.published.isoformat() if result.published else None,
+                    "pdf_url": result.pdf_url,
+                    "categories": list(result.categories) if result.categories else [],
                 }
             )
         return papers
@@ -163,37 +386,111 @@ def _fetch_with_arxiv_package_legacy(search: arxiv.Search, max_results: int, enf
         _mark_arxiv_request_finished()
 
 
-def _fetch_batch_with_fallback(term: str, limit: int, start: int, enforce_interval: bool) -> tuple[list[dict], str | None]:
+def _fetch_batch_once(
+    term: str,
+    limit: int,
+    start: int,
+    enforce_interval: bool,
+    category: str | None,
+) -> tuple[list[dict], str | None]:
+    source_errors: list[str] = []
+
+    def _call_source(source: str, *, trust_env: bool = True) -> list[dict]:
+        if source == "api":
+            return _fetch_with_httpx(
+                term,
+                limit,
+                start=start,
+                enforce_interval=enforce_interval,
+                category=category,
+                trust_env=trust_env,
+            )
+        if source == "rss":
+            return _fetch_with_rss(
+                term,
+                max(limit * RSS_CANDIDATE_MULTIPLIER, limit),
+                category=category,
+                enforce_interval=False,
+                trust_env=trust_env,
+            )[:limit]
+        return _fetch_with_html_search(
+            term,
+            limit,
+            start=start,
+            category=category,
+            enforce_interval=False,
+            trust_env=trust_env,
+        )
+
+    def _try_source(source: str, label: str) -> tuple[list[dict], str | None] | None:
+        try:
+            papers = _call_source(source)
+            if papers:
+                note = None if source == "api" else f"官方 API 失败后已改用 {label} 获取"
+                return papers, note
+            source_errors.append(f"{label}: 返回空结果")
+            return None
+        except Exception as exc:
+            if _looks_like_proxy_refusal(exc):
+                try:
+                    papers = _call_source(source, trust_env=False)
+                    if papers:
+                        note = f"{label} 检测到本机代理端口拒绝连接，已改用直连获取"
+                        if source != "api":
+                            note = f"官方 API 失败后，{note}"
+                        return papers, note
+                except Exception as direct_error:
+                    source_errors.append(f"{label}: 代理拒绝且直连失败：{direct_error}")
+                    return None
+            source_errors.append(f"{label}: {exc}")
+            return None
+
+    for source, label in (("api", "arXiv API"), ("rss", "arXiv RSS"), ("html", "arXiv 搜索页")):
+        result = _try_source(source, label)
+        if result is not None:
+            return result
+
+    detail = "; ".join(source_errors[-3:]) if source_errors else "无可用源"
+    raise RuntimeError(f"arXiv 多源拉取失败：{detail}")
+
+
+def _fetch_batch_with_fallback(
+    term: str,
+    limit: int,
+    start: int,
+    enforce_interval: bool,
+    category: str | None,
+) -> tuple[list[dict], str | None]:
     """Fetch one batch. On transient read errors, retry with 3 papers, then 1 paper."""
     try:
-        return _fetch_with_httpx(term, limit, start=start, enforce_interval=enforce_interval), None
+        return _fetch_batch_once(term, limit, start, enforce_interval, category)
     except Exception as exc:
         if _is_arxiv_rate_limit_error(exc):
-            raise RuntimeError("arXiv 请求频繁（HTTP 429），这不是连接中断快速重试") from exc
+            raise RuntimeError("arXiv 请求频繁（HTTP 429），请稍后重试。") from exc
         if not _is_transient_arxiv_read_error(exc):
             raise
 
         time.sleep(TRANSIENT_RETRY_DELAY_SECONDS)
         retry_limit = min(limit, 3)
         try:
-            return _fetch_with_httpx(term, retry_limit, start=start, enforce_interval=False), (
-                "连接中断后已用 3 篇小批量重试成功"
-            )
+            batch, note = _fetch_batch_once(term, retry_limit, start, False, category)
+            fallback_note = "连接中断后已用 3 篇小批量重试成功"
+            return batch, f"{fallback_note}；{note}" if note else fallback_note
         except Exception as retry_error:
             if _is_arxiv_rate_limit_error(retry_error):
-                raise RuntimeError("arXiv 请求频繁（HTTP 429），这不是连接中断快速重试") from retry_error
+                raise RuntimeError("arXiv 请求频繁（HTTP 429），请稍后重试。") from retry_error
             if not _is_transient_arxiv_read_error(retry_error) or retry_limit <= 1:
                 raise
 
             try:
-                return _fetch_with_httpx(term, 1, start=start, enforce_interval=False), (
-                    "连接中断，3 篇重试失败后已降级到 1 篇"
-                )
+                batch, note = _fetch_batch_once(term, 1, start, False, category)
+                fallback_note = "连接中断，3 篇重试失败后已降级到 1 篇"
+                return batch, f"{fallback_note}；{note}" if note else fallback_note
             except Exception as final_retry_error:
                 if _is_arxiv_rate_limit_error(final_retry_error):
-                    raise RuntimeError("arXiv 请求频繁（HTTP 429），这不是连接中断快速重试") from final_retry_error
+                    raise RuntimeError("arXiv 请求频繁（HTTP 429），请稍后重试。") from final_retry_error
                 raise RuntimeError(
-                    f"arXiv 连接中断，3 篇和 1 篇降级重试仍失败: {final_retry_error}"
+                    f"arXiv 连接中断，3 篇和 1 篇降级重试仍失败：{final_retry_error}"
                 ) from final_retry_error
 
 
@@ -221,14 +518,14 @@ def fetch_arxiv_papers_with_meta(query: str, max_results: int = 10, category: st
         enforce_interval = index > 0
         batches_attempted += 1
         try:
-            batch, fallback_note = _fetch_batch_with_fallback(term, limit, start, enforce_interval)
+            batch, fallback_note = _fetch_batch_with_fallback(term, limit, start, enforce_interval, category)
             if fallback_note:
                 fallback_notes.append(f"第 {index + 1} 批：{fallback_note}")
             # Rollback path:
             # search = arxiv.Search(query=term, max_results=limit, sort_by=arxiv.SortCriterion.SubmittedDate)
             # batch = _fetch_with_arxiv_package_legacy(search, limit, enforce_interval=enforce_interval)
         except Exception as exc:
-            stopped_reason = f"第 {index + 1} 批 arXiv 拉取失败: {exc}"
+            stopped_reason = f"第 {index + 1} 批 arXiv 拉取失败：{exc}"
             errors.append(stopped_reason)
             if papers and _is_arxiv_rate_limit_error(exc):
                 break
@@ -250,6 +547,7 @@ def fetch_arxiv_papers_with_meta(query: str, max_results: int = 10, category: st
             "requested": max_results,
             "fetched": len(papers),
             "query": term,
+            "category": category,
             "batch_size": batch_size,
             "batch_interval_seconds": MIN_ARXIV_INTERVAL_SECONDS,
             "batches_attempted": batches_attempted,
@@ -262,7 +560,7 @@ def fetch_arxiv_papers_with_meta(query: str, max_results: int = 10, category: st
         return papers, meta
 
     detail = "; ".join(errors[-3:]) if errors else "无可用结果"
-    raise RuntimeError(f"arXiv 拉取失败，所有分批请求均未成功: {detail}")
+    raise RuntimeError(f"arXiv 拉取失败，所有分批请求均未成功：{detail}")
 
 
 def fetch_arxiv_papers(query: str, max_results: int = 10, category: str | None = None) -> list[dict]:
@@ -280,17 +578,19 @@ def fetch_arxiv_papers_single_request_legacy(
     max_results = max(1, min(max_results, 50))
     search = arxiv.Search(query=q, max_results=max_results, sort_by=arxiv.SortCriterion.SubmittedDate)
     try:
-        return _fetch_with_httpx(q, max_results)
+        return _fetch_with_httpx(q, max_results, category=category)
         # Rollback path:
         # return _fetch_with_arxiv_package_legacy(search, max_results)
     except Exception as exc:
         if _is_arxiv_rate_limit_error(exc):
-            raise RuntimeError("arXiv 请求频繁，请稍后重试（HTTP 429）") from exc
+            raise RuntimeError("arXiv 请求频繁，请稍后重试（HTTP 429）。") from exc
         if _is_transient_arxiv_read_error(exc):
             try:
-                return _fetch_with_httpx(q, min(max_results, 3), enforce_interval=False)
+                return _fetch_with_httpx(q, min(max_results, 3), enforce_interval=False, category=category)
                 # Rollback path:
                 # return _fetch_with_arxiv_package_legacy(search, min(max_results, 3), enforce_interval=False)
             except Exception as retry_error:
-                raise RuntimeError(f"arXiv 连接中断，已用 3 篇小批量快速重试仍失败: {retry_error}") from retry_error
-        raise RuntimeError(f"arXiv 拉取失败: {exc}") from exc
+                raise RuntimeError(
+                    f"arXiv 连接中断，已用 3 篇小批量快速重试仍失败：{retry_error}"
+                ) from retry_error
+        raise RuntimeError(f"arXiv 拉取失败：{exc}") from exc

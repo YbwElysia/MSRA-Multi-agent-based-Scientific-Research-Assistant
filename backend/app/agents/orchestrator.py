@@ -18,6 +18,7 @@ from app.agents.paper_resolve import resolve_paper_for_conversation, search_pape
 from app.agents.specialist_dispatch import display_name, execute_specialist
 from app.core.llm import get_chat_llm
 from app.models.entities import Conversation
+from app.services.memory_service import memory_context
 
 # ybw [2026-05-27]: LLM 路由 JSON schema（OpenAI 兼容，不依赖 function calling API）
 ORCHESTRATOR_PROMPT = """你是 MainAgent，科研文献智能系统的编排者（Orchestrator）。
@@ -92,6 +93,7 @@ async def plan_route(
     *,
     active_agent: str | None,
     has_paper: bool,
+    long_term_memory: str | None = None,
 ) -> RoutePlan:
     """LLM 选路；失败时回退正则。"""
     llm = get_chat_llm(temperature=0.1)
@@ -99,6 +101,8 @@ async def plan_route(
     messages = [
         SystemMessage(content=ORCHESTRATOR_PROMPT + "\n\n" + context),
     ]
+    if long_term_memory:
+        messages.append(SystemMessage(content=long_term_memory))
     for msg in history[-12:]:
         if msg["role"] == "user":
             messages.append(HumanMessage(content=msg["content"]))
@@ -181,6 +185,7 @@ async def handle_conversation_turn(
     - 否则 Main LLM 选路 → handoff 或自答
     """
     active = conv.active_agent or "MainAgent"
+    long_term_memory = await memory_context(db, user_message)
 
     if wants_release_to_main(user_message):
         return TurnResult(
@@ -223,6 +228,7 @@ async def handle_conversation_turn(
         history,
         active_agent=active,
         has_paper=bool(conv.paper_id or paper_text or lib_match),
+        long_term_memory=long_term_memory,
     )
 
     if plan.decision == "handoff" and plan.intent:
@@ -305,6 +311,7 @@ async def handle_conversation_turn(
             history=history,
             paper_text=paper_text,
             paper_title=paper_title,
+            long_term_memory=long_term_memory,
         )
     except Exception as e:
         answer = f"⚠️ 服务暂时不可用：{e}\n\n请检查大模型 API 配置。"

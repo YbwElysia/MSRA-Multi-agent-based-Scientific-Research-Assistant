@@ -1,6 +1,12 @@
-from fastapi import APIRouter
+from datetime import datetime
 
+from fastapi import APIRouter, Depends
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import get_db
 from app.core.config import get_settings
+from app.models.entities import AgentTask, TaskStatus, TrackerRun
 
 router = APIRouter()
 
@@ -13,6 +19,28 @@ async def health():
         "service": "科研文献分析与辅助生成系统",
         "llm_configured": bool(s.llm_api_key),
         "model": s.llm_model,
+    }
+
+
+@router.post("/shutdown/cleanup")
+async def shutdown_cleanup(db: AsyncSession = Depends(get_db)):
+    message = "应用关闭或重启，后台任务已中断，请重新运行"
+    unfinished = [TaskStatus.pending, TaskStatus.running]
+    task_result = await db.execute(
+        update(AgentTask)
+        .where(AgentTask.status.in_(unfinished))
+        .values(status=TaskStatus.failed, error_message=message)
+    )
+    run_result = await db.execute(
+        update(TrackerRun)
+        .where(TrackerRun.status.in_(unfinished))
+        .values(status=TaskStatus.failed, error_message=message, finished_at=datetime.now())
+    )
+    await db.commit()
+    return {
+        "status": "ok",
+        "agent_tasks_updated": task_result.rowcount or 0,
+        "tracker_runs_updated": run_result.rowcount or 0,
     }
 
 

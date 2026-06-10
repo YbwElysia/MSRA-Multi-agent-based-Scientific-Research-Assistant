@@ -65,6 +65,7 @@ async def chat(
     history: list[dict],
     paper_text: str | None = None,
     paper_title: str | None = None,
+    long_term_memory: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """
     ybw [2026-05-23]: 核心对话方法，支持流式输出。
@@ -80,6 +81,8 @@ async def chat(
 
     # 构建消息列表
     system_content = MAIN_SYSTEM_PROMPT
+    if long_term_memory:
+        system_content += f"\n\n{long_term_memory}"
     if paper_text:
         title_hint = f"（《{paper_title}》）" if paper_title else ""
         truncated = paper_text[:20000]
@@ -112,6 +115,7 @@ async def chat_sync(
     history: list[dict],
     paper_text: str | None = None,
     paper_title: str | None = None,
+    long_term_memory: str | None = None,
 ) -> str:
     """
     ybw [2026-05-23]: 非流式版本，返回完整回复字符串（供 API 批处理使用）。
@@ -119,6 +123,8 @@ async def chat_sync(
     llm = get_chat_llm()
 
     system_content = MAIN_SYSTEM_PROMPT
+    if long_term_memory:
+        system_content += f"\n\n{long_term_memory}"
     if paper_text:
         title_hint = f"（《{paper_title}》）" if paper_title else ""
         truncated = paper_text[:20000]
@@ -136,4 +142,3 @@ async def chat_sync(
 
     resp = await llm.ainvoke(messages)
     return resp.content or ""
-

@@ -1,7 +1,7 @@
 import enum
 from datetime import date, datetime
 
-from sqlalchemy import JSON, Date, DateTime, Enum, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, JSON, Date, DateTime, Enum, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -54,9 +54,9 @@ class Subscription(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     seen_arxiv_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
     daily_fetch_limit: Mapped[int] = mapped_column(Integer, default=5)
-    daily_brief_limit: Mapped[int] = mapped_column(Integer, default=2)
-    weekly_fetch_limit: Mapped[int] = mapped_column(Integer, default=15)
-    weekly_brief_limit: Mapped[int] = mapped_column(Integer, default=4)
+    daily_brief_limit: Mapped[int] = mapped_column(Integer, default=5)
+    weekly_fetch_limit: Mapped[int] = mapped_column(Integer, default=5)
+    weekly_brief_limit: Mapped[int] = mapped_column(Integer, default=5)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     tracked_papers: Mapped[list["TrackedPaper"]] = relationship(
@@ -176,6 +176,25 @@ class AgentTrace(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     task: Mapped[AgentTask] = relationship(back_populates="traces")
+
+
+class AppMemory(Base):
+    __tablename__ = "app_memories"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    memory_type: Mapped[str] = mapped_column(String(32), default="preference", index=True)
+    memory_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    content: Mapped[str] = mapped_column(Text)
+    confidence: Mapped[float] = mapped_column(Float, default=0.7)
+    access_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_accessed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source_conversation_id: Mapped[int | None] = mapped_column(ForeignKey("conversations.id"), nullable=True, index=True)
+    source_message_id: Mapped[int | None] = mapped_column(ForeignKey("conversation_messages.id"), nullable=True, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class Digest(Base):

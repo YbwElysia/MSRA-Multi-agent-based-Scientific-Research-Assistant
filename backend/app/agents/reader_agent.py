@@ -18,6 +18,7 @@ _DIRECT_TEXT_LIMIT = 28000
 _CHUNK_SIZE = 12000
 _CHUNK_OVERLAP = 800
 _COMBINED_NOTES_LIMIT = 30000
+_MAX_CHUNKS_PER_PASS = 5
 
 # ybw [2026-05-23]: 深度理解提示词（合并原 ANALYST_PROMPT）
 _UNDERSTAND_PROMPT = """你是科研文献深度理解专家（ReaderAgent · 理解模式）。
@@ -61,26 +62,38 @@ def _split_text(text: str, chunk_size: int = _CHUNK_SIZE, overlap: int = _CHUNK_
     return chunks
 
 
+def _select_representative_chunks(chunks: list[str], limit: int = _MAX_CHUNKS_PER_PASS) -> list[tuple[int, int, str]]:
+    total = len(chunks)
+    if total <= limit:
+        return [(i + 1, total, chunk) for i, chunk in enumerate(chunks)]
+
+    if limit <= 1:
+        indexes = [0]
+    else:
+        indexes = sorted({round(i * (total - 1) / (limit - 1)) for i in range(limit)})
+    return [(idx + 1, total, chunks[idx]) for idx in indexes]
+
+
 async def _read_chunks(paper_text: str, task: str) -> str:
     """
     对长论文逐块阅读，生成中间笔记；最终理解/提取再基于这些笔记汇总。
     这不是 RAG 检索，而是 map-reduce 式全文覆盖。
     """
     llm = get_chat_llm()
-    chunks = _split_text(paper_text)
+    chunks = _select_representative_chunks(_split_text(paper_text))
     notes: list[str] = []
 
-    for i, chunk in enumerate(chunks, start=1):
+    for i, total, chunk in chunks:
         resp = await llm.ainvoke([
             SystemMessage(content="你是论文分块阅读助手。请只基于当前片段提取信息，不要补充片段外内容。"),
             HumanMessage(content=(
                 f"任务：{task}\n"
-                f"当前是第 {i}/{len(chunks)} 个论文片段。\n\n"
+                f"当前是第 {i}/{total} 个论文代表性片段。\n\n"
                 "请提取本片段中与任务相关的信息，保留章节、方法、公式、实验、数据集、结论等关键细节。\n\n"
                 f"论文片段：\n{chunk}"
             )),
         ])
-        notes.append(f"## 片段 {i}/{len(chunks)}\n{resp.content or ''}")
+        notes.append(f"## 片段 {i}/{total}\n{resp.content or ''}")
 
     return "\n\n".join(notes)[:_COMBINED_NOTES_LIMIT]
 

@@ -18,6 +18,7 @@ from app.services.pipeline import run_qa_task
 from app.services.ppt_export import export_pptx
 from app.services.subscription_strategy import subscription_search_query
 from app.services.tracker_service import (
+    clamp_tracking_limit,
     current_tracker_period,
     get_or_create_tracker_run,
     list_tracked_feed,
@@ -147,10 +148,10 @@ async def _create_tracker_subscription(db: AsyncSession, message: str) -> Subscr
         arxiv_category="cs",
         arxiv_category_label="计算机科学(Computer Science)",
         is_active=True,
-        daily_fetch_limit=10,
+        daily_fetch_limit=5,
         daily_brief_limit=5,
-        weekly_fetch_limit=20,
-        weekly_brief_limit=8,
+        weekly_fetch_limit=5,
+        weekly_brief_limit=5,
     )
     db.add(sub)
     await db.flush()
@@ -213,13 +214,15 @@ async def _tracker_limits_for_subscription(
     mode: str,
 ) -> tuple[int, int | None]:
     if not subscription_id:
-        return 20, None
+        return 5, None
     sub = await db.get(Subscription, subscription_id)
     if not sub:
-        return 20, None
+        return 5, None
     if mode in ("weekly", "trends"):
-        return sub.weekly_fetch_limit or 20, sub.weekly_brief_limit or 8
-    return sub.daily_fetch_limit or 10, sub.daily_brief_limit or 5
+        fetch_limit = clamp_tracking_limit(sub.weekly_fetch_limit)
+        return fetch_limit, min(clamp_tracking_limit(sub.weekly_brief_limit), fetch_limit)
+    fetch_limit = clamp_tracking_limit(sub.daily_fetch_limit)
+    return fetch_limit, min(clamp_tracking_limit(sub.daily_brief_limit), fetch_limit)
 
 
 async def _latest_digest(db: AsyncSession, digest_type: str, subscription_id: int | None) -> Digest | None:
@@ -381,18 +384,6 @@ async def execute_specialist(
     """执行专家任务，返回 (reply, agent_display_name, meta)。"""
     agent, action = intent
     has_inline_paper = bool(paper_text and paper_text.strip())
-    if has_inline_paper:
-        paper = None
-        resolve_err = None
-        body = paper_text.strip()
-        title = paper_title or "临时论文"
-    else:
-        paper, resolve_err = await _resolve_paper(db, conv, user_message)
-        body = await _paper_body(paper, None)
-        title = paper.title if paper else (paper_title or "")
-
-    if resolve_err:
-        return resolve_err, "MainAgent", {"intent": intent, "error": "paper_resolve_failed"}
 
     if agent == "tracker":
         if action == "feed":
@@ -416,6 +407,19 @@ async def execute_specialist(
         else:
             reply = f"❌ 下载失败：{result.get('message', '未知错误')}"
         return reply, "LibrarianAgent", {"intent": intent, **result}
+
+    if has_inline_paper:
+        paper = None
+        resolve_err = None
+        body = paper_text.strip()
+        title = paper_title or "临时论文"
+    else:
+        paper, resolve_err = await _resolve_paper(db, conv, user_message)
+        body = await _paper_body(paper, None)
+        title = paper.title if paper else (paper_title or "")
+
+    if resolve_err:
+        return resolve_err, "MainAgent", {"intent": intent, "error": "paper_resolve_failed"}
 
     if agent in ("reader", "builder") and not body.strip():
         if paper:

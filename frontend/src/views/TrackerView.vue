@@ -52,16 +52,16 @@
             <div class="settings-title">跟踪参数</div>
             <div class="settings-grid">
               <el-form-item label="日报采集">
-                <el-input-number v-model="form.daily_fetch_limit" :min="1" :max="100" size="small" />
+                <el-input-number v-model="form.daily_fetch_limit" :min="trackingLimitMin" :max="trackingLimitMax" size="small" />
               </el-form-item>
               <el-form-item label="日报简报">
-                <el-input-number v-model="form.daily_brief_limit" :min="0" :max="form.daily_fetch_limit" size="small" />
+                <el-input-number v-model="form.daily_brief_limit" :min="trackingLimitMin" :max="form.daily_fetch_limit" size="small" />
               </el-form-item>
               <el-form-item label="周报采集">
-                <el-input-number v-model="form.weekly_fetch_limit" :min="1" :max="200" size="small" />
+                <el-input-number v-model="form.weekly_fetch_limit" :min="trackingLimitMin" :max="trackingLimitMax" size="small" />
               </el-form-item>
               <el-form-item label="周报简报">
-                <el-input-number v-model="form.weekly_brief_limit" :min="0" :max="form.weekly_fetch_limit" size="small" />
+                <el-input-number v-model="form.weekly_brief_limit" :min="trackingLimitMin" :max="form.weekly_fetch_limit" size="small" />
               </el-form-item>
             </div>
           </div>
@@ -351,16 +351,16 @@
           <div class="settings-title">跟踪参数</div>
           <div class="settings-grid">
             <el-form-item label="日报采集">
-              <el-input-number v-model="editForm.daily_fetch_limit" :min="1" :max="100" size="small" />
+              <el-input-number v-model="editForm.daily_fetch_limit" :min="trackingLimitMin" :max="trackingLimitMax" size="small" />
             </el-form-item>
             <el-form-item label="日报简报">
-              <el-input-number v-model="editForm.daily_brief_limit" :min="0" :max="editForm.daily_fetch_limit" size="small" />
+              <el-input-number v-model="editForm.daily_brief_limit" :min="trackingLimitMin" :max="editForm.daily_fetch_limit" size="small" />
             </el-form-item>
             <el-form-item label="周报采集">
-              <el-input-number v-model="editForm.weekly_fetch_limit" :min="1" :max="200" size="small" />
+              <el-input-number v-model="editForm.weekly_fetch_limit" :min="trackingLimitMin" :max="trackingLimitMax" size="small" />
             </el-form-item>
             <el-form-item label="周报简报">
-              <el-input-number v-model="editForm.weekly_brief_limit" :min="0" :max="editForm.weekly_fetch_limit" size="small" />
+              <el-input-number v-model="editForm.weekly_brief_limit" :min="trackingLimitMin" :max="editForm.weekly_fetch_limit" size="small" />
             </el-form-item>
           </div>
         </div>
@@ -522,11 +522,13 @@ const recordTotal = ref(0)
 const recordFilters = ref({ keyword: '', mode: '', status: '', trigger_type: '' })
 const recordDetailVisible = ref(false)
 const recordDetail = ref(null)
+const trackingLimitMin = 5
+const trackingLimitMax = 10
 const defaultTrackingConfig = {
   daily_fetch_limit: 5,
-  daily_brief_limit: 2,
-  weekly_fetch_limit: 15,
-  weekly_brief_limit: 4,
+  daily_brief_limit: 5,
+  weekly_fetch_limit: 5,
+  weekly_brief_limit: 5,
 }
 const arxivCategoryOptions = [
   { value: 'cs', label: '计算机科学 (Computer Science)' },
@@ -743,8 +745,14 @@ function fetchSummaryValue(key) {
   return value === undefined || value === null ? '-' : value
 }
 
+function clampTrackingLimit(value, fallback = trackingLimitMin) {
+  const n = Number(value)
+  const raw = Number.isFinite(n) && n > 0 ? n : fallback
+  return Math.max(trackingLimitMin, Math.min(raw, trackingLimitMax))
+}
+
 function subLimit(sub, key) {
-  return sub?.[key] ?? defaultTrackingConfig[key]
+  return clampTrackingLimit(sub?.[key], defaultTrackingConfig[key])
 }
 
 function categoryLabel(value, fallback = '') {
@@ -760,10 +768,10 @@ function normalizedSubPayload(source) {
     keywords: userQuery,
     arxiv_category: source.arxiv_category,
     is_active: source.is_active ?? true,
-    daily_fetch_limit: Number(source.daily_fetch_limit) || defaultTrackingConfig.daily_fetch_limit,
-    daily_brief_limit: Number(source.daily_brief_limit) || 0,
-    weekly_fetch_limit: Number(source.weekly_fetch_limit) || defaultTrackingConfig.weekly_fetch_limit,
-    weekly_brief_limit: Number(source.weekly_brief_limit) || 0,
+    daily_fetch_limit: clampTrackingLimit(source.daily_fetch_limit, defaultTrackingConfig.daily_fetch_limit),
+    daily_brief_limit: clampTrackingLimit(source.daily_brief_limit, defaultTrackingConfig.daily_brief_limit),
+    weekly_fetch_limit: clampTrackingLimit(source.weekly_fetch_limit, defaultTrackingConfig.weekly_fetch_limit),
+    weekly_brief_limit: clampTrackingLimit(source.weekly_brief_limit, defaultTrackingConfig.weekly_brief_limit),
   }
   payload.daily_brief_limit = Math.min(payload.daily_brief_limit, payload.daily_fetch_limit)
   payload.weekly_brief_limit = Math.min(payload.weekly_brief_limit, payload.weekly_fetch_limit)

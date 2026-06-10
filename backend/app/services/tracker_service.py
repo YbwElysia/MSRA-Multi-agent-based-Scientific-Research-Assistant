@@ -25,16 +25,24 @@ from app.services.subscription_strategy import subscription_search_query
 BRIEF_LIMIT_BY_MODE = {
     "daily": 5,
     "recommend": 5,
-    "weekly": 12,
-    "trends": 12,
+    "weekly": 5,
+    "trends": 5,
 }
 
 MIN_REPORT_PAPERS_BY_MODE = {
-    "daily": 3,
-    "weekly": 8,
-    "trends": 8,
-    "recommend": 3,
+    "daily": 5,
+    "weekly": 5,
+    "trends": 5,
+    "recommend": 5,
 }
+
+TRACKING_LIMIT_MIN = 5
+TRACKING_LIMIT_MAX = 10
+
+
+def clamp_tracking_limit(value: int | None, default: int = TRACKING_LIMIT_MIN) -> int:
+    raw = default if value is None else value
+    return max(TRACKING_LIMIT_MIN, min(int(raw), TRACKING_LIMIT_MAX))
 
 
 def current_tracker_period(mode: str, today: date | None = None) -> tuple[date, str]:
@@ -87,13 +95,17 @@ async def get_or_create_tracker_run(
     subscription_id: int | None = None,
     keywords: str | None = None,
     arxiv_category: str | None = None,
-    max_results: int = 20,
+    max_results: int = 5,
     brief_limit: int | None = None,
     generate_briefs: bool = True,
     use_library_recommend: bool = True,
     trigger_type: str = "manual",
+    force_refresh: bool = False,
 ) -> tuple[TrackerRun, AgentTask, bool]:
     mode = normalize_tracker_mode(mode)
+    max_results = clamp_tracking_limit(max_results)
+    if brief_limit is not None:
+        brief_limit = min(clamp_tracking_limit(brief_limit), max_results)
     run_date, period_key = current_tracker_period(mode)
     topic_key = make_tracker_topic_key(subscription_id, keywords, arxiv_category)
     payload = {
@@ -106,6 +118,7 @@ async def get_or_create_tracker_run(
         "generate_briefs": generate_briefs,
         "use_library_recommend": use_library_recommend,
         "trigger_type": trigger_type,
+        "force_refresh": force_refresh,
         "topic_key": topic_key,
         "run_date": run_date.isoformat(),
         "period_key": period_key,
@@ -114,20 +127,22 @@ async def get_or_create_tracker_run(
     if mode == "weekly":
         legacy_period_filter = TrackerRun.run_date.between(run_date, run_date + timedelta(days=6))
 
-    existing = await db.execute(
-        select(TrackerRun)
-        .where(
-            TrackerRun.topic_key == topic_key,
-            TrackerRun.mode == mode,
-            or_(
-                TrackerRun.period_key == period_key,
-                (TrackerRun.period_key.is_(None) & legacy_period_filter),
-            ),
+    tracker_run = None
+    if not force_refresh:
+        existing = await db.execute(
+            select(TrackerRun)
+            .where(
+                TrackerRun.topic_key == topic_key,
+                TrackerRun.mode == mode,
+                or_(
+                    TrackerRun.period_key == period_key,
+                    (TrackerRun.period_key.is_(None) & legacy_period_filter),
+                ),
+            )
+            .order_by(TrackerRun.created_at.desc())
+            .limit(1)
         )
-        .order_by(TrackerRun.created_at.desc())
-        .limit(1)
-    )
-    tracker_run = existing.scalar_one_or_none()
+        tracker_run = existing.scalar_one_or_none()
     if tracker_run:
         tracker_run.period_key = tracker_run.period_key or period_key
         if tracker_run.status == TaskStatus.failed:
@@ -473,16 +488,21 @@ async def run_tracker_workflow(
     subscription_id: int | None = None,
     keywords: str | None = None,
     arxiv_category: str | None = None,
-    max_results: int = 20,
+    max_results: int = 5,
     brief_limit: int | None = None,
     generate_briefs: bool = True,
     use_library_recommend: bool = True,
     trigger_type: str = "manual",
+    force_refresh: bool = False,
 ) -> dict:
     """
     mode: daily | weekly | trends | fetch_only | recommend
     """
+    task_id = task.id
     mode = normalize_tracker_mode(mode)
+    max_results = clamp_tracking_limit(max_results)
+    if brief_limit is not None:
+        brief_limit = min(clamp_tracking_limit(brief_limit), max_results)
     tracker_run = await db.get(TrackerRun, tracker_run_id) if tracker_run_id else None
     run_period_key = period_key or (tracker_run.period_key if tracker_run else None)
     if not run_period_key:
@@ -528,7 +548,7 @@ async def run_tracker_workflow(
         dedupe_seen = seen if mode in ("daily", "fetch_only", "recommend") else set()
         papers, m2 = tool_papers_dedupe(papers, dedupe_seen, lib_arxiv)
         if mode in ("weekly", "trends"):
-            history_limit = max(max_results, MIN_REPORT_PAPERS_BY_MODE.get(mode, 8) * 2)
+            history_limit = max(max_results, MIN_REPORT_PAPERS_BY_MODE.get(mode, 5) * 2)
             history_papers = await _recent_tracked_paper_dicts(db, subscription_id, limit=history_limit)
             papers = _merge_papers_by_arxiv_id(papers, history_papers, limit=max_results)
             m2 = {
@@ -588,7 +608,7 @@ async def run_tracker_workflow(
             return task.result
 
         # --- Tool 3: library_recommend (可选) ---
-        min_report_papers = MIN_REPORT_PAPERS_BY_MODE.get(mode, 3)
+        min_report_papers = MIN_REPORT_PAPERS_BY_MODE.get(mode, 5)
         if deduped_count < min_report_papers:
             error_message = (
                 f"{mode} 结果不足：目标拉取 {max_results} 篇，实际拉取 {fetched_count} 篇，"
@@ -631,7 +651,8 @@ async def run_tracker_workflow(
         await _log(logger, "call_tool:papers_rank_cluster", m4)
 
         # --- Tool 5: paper_brief_generate ---
-        effective_brief_limit = BRIEF_LIMIT_BY_MODE.get(mode, 0) if brief_limit is None else max(0, brief_limit)
+        effective_brief_limit = BRIEF_LIMIT_BY_MODE.get(mode, 0) if brief_limit is None else brief_limit
+        effective_brief_limit = min(clamp_tracking_limit(effective_brief_limit), max_results)
         generated_brief_count = 0
         if generate_briefs and effective_brief_limit > 0:
             batch_size = min(effective_brief_limit, len(papers))
@@ -752,12 +773,16 @@ async def run_tracker_workflow(
         return task.result
 
     except Exception as e:
-        task.status = TaskStatus.failed
-        task.error_message = str(e)
-        if tracker_run:
-            tracker_run.status = TaskStatus.failed
-            tracker_run.error_message = str(e)
-            tracker_run.finished_at = datetime.now()
+        await db.rollback()
+        failed_task = await db.get(AgentTask, task_id)
+        failed_run = await db.get(TrackerRun, tracker_run_id) if tracker_run_id else None
+        if failed_task:
+            failed_task.status = TaskStatus.failed
+            failed_task.error_message = str(e)
+        if failed_run:
+            failed_run.status = TaskStatus.failed
+            failed_run.error_message = str(e)
+            failed_run.finished_at = datetime.now()
         await db.commit()
         raise
 

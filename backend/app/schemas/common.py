@@ -5,10 +5,10 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class SubscriptionTrackingConfig(BaseModel):
-    daily_fetch_limit: int = Field(default=5, ge=1, le=100)
-    daily_brief_limit: int = Field(default=2, ge=0, le=100)
-    weekly_fetch_limit: int = Field(default=15, ge=1, le=200)
-    weekly_brief_limit: int = Field(default=4, ge=0, le=200)
+    daily_fetch_limit: int = Field(default=5, ge=5, le=10)
+    daily_brief_limit: int = Field(default=5, ge=5, le=10)
+    weekly_fetch_limit: int = Field(default=5, ge=5, le=10)
+    weekly_brief_limit: int = Field(default=5, ge=5, le=10)
 
     @model_validator(mode="after")
     def brief_limits_must_fit_fetch_limits(self):
@@ -120,9 +120,9 @@ class SubscriptionOut(BaseModel):
     is_active: bool
     deleted_at: datetime | None = None
     daily_fetch_limit: int = 5
-    daily_brief_limit: int = 2
-    weekly_fetch_limit: int = 15
-    weekly_brief_limit: int = 4
+    daily_brief_limit: int = 5
+    weekly_fetch_limit: int = 5
+    weekly_brief_limit: int = 5
 
     model_config = {"from_attributes": True}
 

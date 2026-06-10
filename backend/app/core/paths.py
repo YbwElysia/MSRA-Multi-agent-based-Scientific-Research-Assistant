@@ -1,7 +1,18 @@
 """应用数据目录 — 开发环境与 PyInstaller 打包后均可用。"""
 
+import os
 import sys
 from pathlib import Path
+
+
+def _env_path(name: str) -> Path | None:
+    raw = os.environ.get(name)
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser().resolve()
+    except OSError:
+        return Path(raw).expanduser()
 
 
 def get_project_root() -> Path:
@@ -15,8 +26,10 @@ def get_project_root() -> Path:
 
 
 def get_data_dir() -> Path:
-    root = get_project_root()
-    data = root / "data"
+    data = _env_path("DIANZI_DATA_DIR")
+    if data is None:
+        user_data = _env_path("DIANZI_USER_DATA")
+        data = user_data / "data" if user_data else get_project_root() / "data"
     data.mkdir(parents=True, exist_ok=True)
     (data / "uploads").mkdir(exist_ok=True)
     (data / "exports").mkdir(exist_ok=True)

@@ -18,6 +18,8 @@ def get_chat_llm(temperature: float = 0.2, streaming: bool = False) -> ChatOpenA
         base_url=s.llm_base_url,
         temperature=temperature,
         streaming=streaming,
+        request_timeout=120,
+        max_retries=2,
     )
 
 

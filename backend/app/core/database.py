@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator, Callable
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -21,10 +22,19 @@ def get_engine():
         url = settings.database_url
         connect_args = {}
         if url.startswith("sqlite"):
-            connect_args = {"check_same_thread": False}
+            connect_args = {"check_same_thread": False, "timeout": 30}
         _engine = create_async_engine(url, echo=False, connect_args=connect_args)
+        if url.startswith("sqlite"):
+            event.listen(_engine.sync_engine, "connect", _configure_sqlite_connection)
         _session_factory = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit=False)
     return _engine
+
+
+def _configure_sqlite_connection(dbapi_connection, connection_record) -> None:
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA busy_timeout=30000")
+    cursor.close()
 
 
 def get_session_factory() -> async_sessionmaker[AsyncSession]:

@@ -25,6 +25,18 @@ async def main_node(state: ResearchState) -> dict:
     user_query = state.get("user_query") or "请分析这篇论文"
     paper_text = state.get("paper_text") or ""
     paper_title = state.get("paper_title") or ""
+    goals = state.get("goals") or []
+
+    if goals:
+        traces = list(state.get("traces") or [])
+        traces.append({
+            "agent": "MainAgent",
+            "action": "route_pipeline",
+            "thought": user_query,
+            "tool_calls": {"goals": goals, "paper_chars": len(paper_text)},
+            "output": "Pipeline goals are already specified; skip full-text MainAgent routing.",
+        })
+        return {"goals": goals, "traces": traces}
 
     # 从状态中重建简短历史（任务流程中通常只有一轮）
     history: list[dict] = []
@@ -38,7 +50,6 @@ async def main_node(state: ResearchState) -> dict:
 
     # 检测是否需要路由到专家 Agent
     intent = main_agent.detect_intent(user_query)
-    goals = state.get("goals") or []
     if intent:
         agent, action = intent
         if agent == "reader" and action == "understand" and "understand" not in goals:

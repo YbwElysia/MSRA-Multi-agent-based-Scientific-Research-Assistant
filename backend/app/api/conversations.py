@@ -15,6 +15,7 @@ from sqlalchemy.orm import selectinload
 from app.agents.orchestrator import handle_conversation_turn
 from app.core.database import get_db
 from app.models.entities import Conversation, ConversationMessage, Paper
+from app.services.memory_service import remember_from_user_message
 
 router = APIRouter()
 
@@ -163,6 +164,12 @@ async def send_message(
     )
     db.add(user_msg)
     await db.flush()
+    await remember_from_user_message(
+        db,
+        conversation_id=conv_id,
+        message_id=user_msg.id,
+        message=body.message,
+    )
 
     turn = await handle_conversation_turn(
         db,

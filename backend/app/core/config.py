@@ -7,9 +7,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from app.core.paths import get_data_dir, get_project_root
 
 
+def _configured_env_file() -> Path | None:
+    raw = os.environ.get("DIANZI_ENV_FILE")
+    if not raw:
+        return None
+    return Path(raw).expanduser()
+
+
 def _env_files() -> tuple[str, ...]:
     root = get_project_root()
-    files = [root / ".env", Path(".env"), Path.cwd() / ".env"]
+    files = [root / ".env", Path(".env"), Path.cwd() / ".env", _configured_env_file()]
     return tuple(str(p) for p in dict.fromkeys(files) if Path(p).is_file())
 
 
@@ -19,7 +26,7 @@ def _read_env_value(key: str, env_files: tuple[str, ...]) -> str:
         return val.strip().strip('"').strip("'")
 
     prefix = f"{key}="
-    for env_file in env_files:
+    for env_file in reversed(env_files):
         for line in Path(env_file).read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
             if stripped.startswith(prefix):
@@ -85,8 +92,8 @@ def normalize_llm_base_url(base_url: str) -> str:
 
 def save_llm_config(api_key: str, base_url: str, model: str) -> None:
     base_url = normalize_llm_base_url(base_url)
-    root = get_project_root()
-    env_path = root / ".env"
+    env_path = _configured_env_file() or (get_project_root() / ".env")
+    env_path.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     if env_path.exists():
         lines = env_path.read_text(encoding="utf-8").splitlines()

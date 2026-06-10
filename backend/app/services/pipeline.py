@@ -18,6 +18,7 @@ ARTIFACT_STATE_KEYS = {
     "code": "code_skeleton",
     "presentation": "presentation",
 }
+PIPELINE_TIMEOUT_SECONDS = 900
 
 
 async def _paper_exists(db: AsyncSession, paper_id: int) -> bool:
@@ -130,7 +131,15 @@ async def run_full_pipeline(
             "traces": [],
             **existing_artifacts,
         }
-        final = await run_pipeline(state)
+        logger = TraceLogger(db, task.id)
+        await logger.log(
+            "MainAgent",
+            "pipeline_start",
+            thought=" -> ".join(goals),
+            tool_calls={"goals": goals, "paper_chars": len(state["paper_text"])},
+            output_summary="Pipeline started.",
+        )
+        final = await asyncio.wait_for(run_pipeline(state), timeout=PIPELINE_TIMEOUT_SECONDS)
 
         if not await _paper_exists(db, paper.id) or not await _task_exists(db, task.id):
             await db.rollback()
@@ -189,6 +198,14 @@ async def run_full_pipeline(
         return task.result
     except asyncio.CancelledError:
         await db.rollback()
+        raise
+    except asyncio.TimeoutError:
+        if await _task_exists(db, task.id):
+            task.status = TaskStatus.failed
+            task.error_message = f"Pipeline timed out after {PIPELINE_TIMEOUT_SECONDS} seconds"
+            await db.commit()
+        else:
+            await db.rollback()
         raise
     except Exception as e:
         if await _task_exists(db, task.id):

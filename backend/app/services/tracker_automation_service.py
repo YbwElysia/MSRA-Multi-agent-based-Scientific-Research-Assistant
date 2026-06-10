@@ -9,7 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import async_session
 from app.models.entities import AgentTask, Subscription, TaskStatus, TrackerAutomation, TrackerAutomationRun
 from app.services.subscription_strategy import subscription_search_query
-from app.services.tracker_service import get_or_create_tracker_run, normalize_tracker_mode, run_tracker_workflow
+from app.services.tracker_service import (
+    clamp_tracking_limit,
+    get_or_create_tracker_run,
+    normalize_tracker_mode,
+    run_tracker_workflow,
+)
 
 MAX_SLEEP_SECONDS = 2 * 60 * 60
 
@@ -71,8 +76,10 @@ async def ensure_default_automations(db: AsyncSession) -> None:
 
 def _limits_for_mode(sub: Subscription, mode: str) -> tuple[int, int]:
     if mode in ("weekly", "trends"):
-        return sub.weekly_fetch_limit or 15, sub.weekly_brief_limit or 4
-    return sub.daily_fetch_limit or 5, sub.daily_brief_limit or 2
+        fetch_limit = clamp_tracking_limit(sub.weekly_fetch_limit)
+        return fetch_limit, min(clamp_tracking_limit(sub.weekly_brief_limit), fetch_limit)
+    fetch_limit = clamp_tracking_limit(sub.daily_fetch_limit)
+    return fetch_limit, min(clamp_tracking_limit(sub.daily_brief_limit), fetch_limit)
 
 
 async def _run_for_subscription(db: AsyncSession, automation: TrackerAutomation, sub_id: int) -> dict:

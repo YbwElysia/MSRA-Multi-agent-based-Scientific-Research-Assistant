@@ -15,6 +15,7 @@ const API_URL = `http://127.0.0.1:${PORT}`
 let mainWindow = null
 let backendProc = null
 let userDataDir = ''
+let isShuttingDown = false
 
 function getResourcesRoot() {
   if (app.isPackaged) {
@@ -71,17 +72,41 @@ function pingApi() {
   })
 }
 
+function postShutdownCleanup() {
+  return new Promise((resolve) => {
+    const req = http.request(
+      `${API_URL}/api/shutdown/cleanup`,
+      { method: 'POST', timeout: 1500 },
+      (res) => {
+        res.resume()
+        res.on('end', resolve)
+      }
+    )
+    req.on('timeout', () => {
+      req.destroy()
+      resolve()
+    })
+    req.on('error', resolve)
+    req.end()
+  })
+}
+
 function startBackend() {
   return new Promise((resolve, reject) => {
     const root = getResourcesRoot()
     const runScript = path.join(root, 'backend', 'run_server.py')
     const python = getPythonCommand()
+    const dataDir = path.join(userDataDir, 'data')
+    const envFile = path.join(userDataDir, '.env')
 
     const env = {
       ...process.env,
       APP_MODE: 'desktop',
       VECTOR_BACKEND: 'local',
       DIANZI_PORT: PORT,
+      DIANZI_USER_DATA: userDataDir,
+      DIANZI_DATA_DIR: dataDir,
+      DIANZI_ENV_FILE: envFile,
     }
 
     backendProc = spawn(python, [runScript], {
@@ -128,7 +153,7 @@ function registerWindowIpc() {
     else mainWindow.maximize()
   })
   ipcMain.on('win-close', () => {
-    if (mainWindow) mainWindow.close()
+    shutdownAndQuit()
   })
   // 前端可通过此 IPC 查询当前是否最大化状态
   ipcMain.handle('win-is-maximized', () => {
@@ -171,6 +196,11 @@ function createWindow() {
   mainWindow.on('closed', () => {
     mainWindow = null
   })
+  mainWindow.on('close', (event) => {
+    if (isShuttingDown) return
+    event.preventDefault()
+    shutdownAndQuit()
+  })
 }
 
 function stopBackend() {
@@ -178,6 +208,17 @@ function stopBackend() {
     backendProc.kill()
     backendProc = null
   }
+}
+
+async function shutdownAndQuit() {
+  if (isShuttingDown) return
+  isShuttingDown = true
+  await postShutdownCleanup()
+  stopBackend()
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.destroy()
+  }
+  app.quit()
 }
 
 app.whenReady().then(async () => {
@@ -199,8 +240,7 @@ app.whenReady().then(async () => {
 })
 
 app.on('window-all-closed', () => {
-  stopBackend()
-  if (process.platform !== 'darwin') app.quit()
+  if (process.platform !== 'darwin') shutdownAndQuit()
 })
 
 app.on('before-quit', stopBackend)

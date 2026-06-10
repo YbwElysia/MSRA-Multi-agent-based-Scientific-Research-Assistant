@@ -10,9 +10,9 @@
     <div class="titlebar">
       <div class="titlebar-drag" />
       <div class="titlebar-controls">
-        <button class="tc-btn tc-close" @click="winClose" title="关闭" />
-        <button class="tc-btn tc-min" @click="winMinimize" title="最小化" />
-        <button class="tc-btn tc-max" @click="winMaximize" title="最大化" />
+        <button class="tc-btn tc-min" @click="winMinimize" title="最小化" aria-label="最小化">&minus;</button>
+        <button class="tc-btn tc-max" @click="winMaximize" title="最大化" aria-label="最大化">&#9633;</button>
+        <button class="tc-btn tc-close" @click="winClose" title="关闭" aria-label="关闭">&times;</button>
       </div>
     </div>
 
@@ -330,7 +330,6 @@ defineExpose({ refreshHealth: loadHealth })
 }
 
 /* ── 自定义标题栏 ── */
-/* ybw [2026-05-23]: Marvis 风格极简标题栏，macOS traffic lights 布局 */
 .titlebar {
   height: 38px;
   flex-shrink: 0;
@@ -346,32 +345,36 @@ defineExpose({ refreshHealth: loadHealth })
 .titlebar-drag {
   flex: 1;
 }
-/* ybw [2026-05-23]: 交通灯按钮（macOS 风格，放在右侧适配 Windows 习惯）*/
 .titlebar-controls {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding-right: 14px;
+  height: 100%;
   /* 按钮不参与拖拽 */
   -webkit-app-region: no-drag;
 }
 .tc-btn {
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
+  width: 54px;
+  height: 100%;
+  border-radius: 0;
   border: none;
   cursor: pointer;
   outline: none;
-  transition: opacity 0.15s, transform 0.1s;
+  transition: background 0.15s, color 0.15s;
   padding: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: "Segoe UI", Arial, sans-serif;
+  font-size: 18px;
+  line-height: 1;
 }
 .tc-btn:hover {
-  opacity: 0.85;
-  transform: scale(1.15);
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text);
 }
-.tc-close  { background: #ff5f57; }
-.tc-min    { background: #febc2e; }
-.tc-max    { background: #28c840; }
+.tc-close:hover {
+  background: #e81123;
+  color: #fff;
+}
 
 /* ── 主体（标题栏以下）── */
 .body-wrap {

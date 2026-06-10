@@ -12,7 +12,7 @@ from app.services.subscription_strategy import (
     normalize_arxiv_category,
     subscription_search_query,
 )
-from app.services.tracker_service import get_or_create_tracker_run, run_tracker_workflow
+from app.services.tracker_service import clamp_tracking_limit, get_or_create_tracker_run, run_tracker_workflow
 
 router = APIRouter()
 
@@ -151,8 +151,10 @@ async def delete_subscription(sub_id: int, db: AsyncSession = Depends(get_db)):
 
 def _limits_for_mode(sub: Subscription, mode: str) -> tuple[int, int]:
     if mode == "weekly":
-        return sub.weekly_fetch_limit or 15, sub.weekly_brief_limit or 4
-    return sub.daily_fetch_limit or 5, sub.daily_brief_limit or 2
+        fetch_limit = clamp_tracking_limit(sub.weekly_fetch_limit)
+        return fetch_limit, min(clamp_tracking_limit(sub.weekly_brief_limit), fetch_limit)
+    fetch_limit = clamp_tracking_limit(sub.daily_fetch_limit)
+    return fetch_limit, min(clamp_tracking_limit(sub.daily_brief_limit), fetch_limit)
 
 
 @router.post("/{sub_id}/run-digest", response_model=MessageResponse)
